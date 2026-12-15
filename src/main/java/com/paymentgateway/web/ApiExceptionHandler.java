@@ -1,0 +1,65 @@
+package com.paymentgateway.web;
+
+import com.paymentgateway.idempotency.IdempotencyKeyReuseException;
+import com.paymentgateway.payment.InvalidPaymentRequestException;
+import com.paymentgateway.payment.InvalidPaymentStateTransitionException;
+import com.paymentgateway.payment.PaymentDomainException;
+import com.paymentgateway.payment.PaymentNotFoundException;
+import org.springframework.dao.CannotAcquireLockException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+import org.springframework.http.ResponseEntity;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+
+/**
+ * Maps domain errors to RFC 7807 problem responses. Framework errors (bad JSON, missing header,
+ * validation) are handled by the base class, also as problem+json with 400.
+ *
+ * <p>Each problem carries a stable machine-readable {@code code}; {@code detail} is for humans.
+ */
+@RestControllerAdvice
+class ApiExceptionHandler extends ResponseEntityExceptionHandler {
+
+    @ExceptionHandler(PaymentNotFoundException.class)
+    ResponseEntity<ProblemDetail> notFound(PaymentNotFoundException e) {
+        return problem(HttpStatus.NOT_FOUND, "payment_not_found", e.getMessage());
+    }
+
+    @ExceptionHandler(InvalidPaymentRequestException.class)
+    ResponseEntity<ProblemDetail> invalidRequest(InvalidPaymentRequestException e) {
+        return problem(HttpStatus.BAD_REQUEST, "invalid_request", e.getMessage());
+    }
+
+    @ExceptionHandler(InvalidPaymentStateTransitionException.class)
+    ResponseEntity<ProblemDetail> invalidTransition(InvalidPaymentStateTransitionException e) {
+        return problem(HttpStatus.CONFLICT, "invalid_state_transition", e.getMessage());
+    }
+
+    /** Remaining business-rule violations: over-refund, currency mismatch, ... */
+    @ExceptionHandler(PaymentDomainException.class)
+    ResponseEntity<ProblemDetail> businessRule(PaymentDomainException e) {
+        return problem(HttpStatus.UNPROCESSABLE_ENTITY, "business_rule_violation", e.getMessage());
+    }
+
+    @ExceptionHandler(IdempotencyKeyReuseException.class)
+    ResponseEntity<ProblemDetail> keyReuse(IdempotencyKeyReuseException e) {
+        return problem(HttpStatus.CONFLICT, "idempotency_key_reuse", e.getMessage());
+    }
+
+    /** Backstop for the @Version check; the row lock normally serialises concurrent changes first. */
+    @ExceptionHandler({ObjectOptimisticLockingFailureException.class, CannotAcquireLockException.class})
+    ResponseEntity<ProblemDetail> concurrentModification(Exception e) {
+        return problem(
+                HttpStatus.CONFLICT, "concurrent_modification", "The payment was modified concurrently; retry");
+    }
+
+    private static ResponseEntity<ProblemDetail> problem(HttpStatus status, String code, String detail) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(status, detail);
+        problem.setTitle(status.getReasonPhrase());
+        problem.setProperty("code", code);
+        return ResponseEntity.status(status).body(problem);
+    }
+}
