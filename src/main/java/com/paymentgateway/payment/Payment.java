@@ -1,0 +1,169 @@
+package com.paymentgateway.payment;
+
+import jakarta.persistence.AttributeOverride;
+import jakarta.persistence.AttributeOverrides;
+import jakarta.persistence.Column;
+import jakarta.persistence.Embedded;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+import jakarta.persistence.Version;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.UUID;
+
+/**
+ * Aggregate root of the payment lifecycle. State only changes through the intent-revealing
+ * methods below, each of which funnels through {@link #transitionTo}, so an illegal transition
+ * can never slip through silently. There are deliberately no setters.
+ *
+ * <p>Time is passed in rather than read from a clock, which keeps the entity deterministic to test.
+ */
+@Entity
+@Table(name = "payments")
+public class Payment {
+
+    static final int MAX_FAILURE_REASON_LENGTH = 255;
+
+    @Id
+    private UUID id;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 32)
+    private PaymentStatus status;
+
+    @Embedded
+    @AttributeOverrides({
+        @AttributeOverride(name = "minorUnits", column = @Column(name = "amount_minor", nullable = false)),
+        @AttributeOverride(name = "currency", column = @Column(name = "currency", nullable = false, length = 3))
+    })
+    private Money amount;
+
+    /** Total refunded so far, in the same currency as {@link #amount}. */
+    @Column(name = "refunded_minor", nullable = false)
+    private long refundedMinor;
+
+    @Column(name = "failure_reason", length = MAX_FAILURE_REASON_LENGTH)
+    private String failureReason;
+
+    /** Optimistic lock: concurrent updates to one payment fail instead of overwriting each other. */
+    @Version
+    private Long version;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    @Column(name = "updated_at", nullable = false)
+    private Instant updatedAt;
+
+    /** For JPA only. */
+    protected Payment() {}
+
+    private Payment(UUID id, Money amount, Instant now) {
+        this.id = id;
+        this.amount = amount;
+        this.status = PaymentStatus.CREATED;
+        this.createdAt = now;
+        this.updatedAt = now;
+    }
+
+    public static Payment create(Money amount, Instant now) {
+        Objects.requireNonNull(amount, "amount");
+        Objects.requireNonNull(now, "now");
+        if (amount.isZero()) {
+            throw new IllegalArgumentException("Payment amount must be positive");
+        }
+        return new Payment(UUID.randomUUID(), amount, now);
+    }
+
+    public void authorize(Instant now) {
+        transitionTo(PaymentStatus.AUTHORIZED, now);
+    }
+
+    public void capture(Instant now) {
+        transitionTo(PaymentStatus.CAPTURED, now);
+    }
+
+    public void cancel(Instant now) {
+        transitionTo(PaymentStatus.CANCELED, now);
+    }
+
+    /**
+     * @param reason a short, non-sensitive description (provider decline code, timeout, ...). Never
+     *     put card data or tokens here. Longer text is truncated to fit the column.
+     */
+    public void fail(String reason, Instant now) {
+        if (reason == null || reason.isBlank()) {
+            throw new IllegalArgumentException("A failure reason is required");
+        }
+        transitionTo(PaymentStatus.FAILED, now);
+        this.failureReason = reason.length() > MAX_FAILURE_REASON_LENGTH
+                ? reason.substring(0, MAX_FAILURE_REASON_LENGTH)
+                : reason;
+    }
+
+    /**
+     * Refunds part or all of the captured amount. The resulting status is derived from the totals:
+     * REFUNDED once everything is refunded, PARTIALLY_REFUNDED before that.
+     */
+    public void refund(Money refund, Instant now) {
+        Objects.requireNonNull(refund, "refund");
+        // Status first: refunding a payment that was never captured is a state error, not an amount error.
+        if (!status.canTransitionTo(PaymentStatus.PARTIALLY_REFUNDED)) {
+            throw new InvalidPaymentStateTransitionException(id, status, PaymentStatus.PARTIALLY_REFUNDED);
+        }
+        if (refund.isZero()) {
+            throw new InvalidRefundException("Refund amount must be positive");
+        }
+        Money totalRefunded = refundedAmount().add(refund); // throws on currency mismatch
+        if (totalRefunded.isGreaterThan(amount)) {
+            throw new InvalidRefundException("Refund of " + refund + " exceeds the refundable amount of "
+                    + amount.subtract(refundedAmount()) + " on payment " + id);
+        }
+        transitionTo(totalRefunded.equals(amount) ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED, now);
+        this.refundedMinor = totalRefunded.minorUnits();
+    }
+
+    private void transitionTo(PaymentStatus target, Instant now) {
+        Objects.requireNonNull(now, "now");
+        if (!status.canTransitionTo(target)) {
+            throw new InvalidPaymentStateTransitionException(id, status, target);
+        }
+        this.status = target;
+        this.updatedAt = now;
+    }
+
+    public UUID id() {
+        return id;
+    }
+
+    public PaymentStatus status() {
+        return status;
+    }
+
+    public Money amount() {
+        return amount;
+    }
+
+    public Money refundedAmount() {
+        return new Money(refundedMinor, amount.currency());
+    }
+
+    public String failureReason() {
+        return failureReason;
+    }
+
+    public Long version() {
+        return version;
+    }
+
+    public Instant createdAt() {
+        return createdAt;
+    }
+
+    public Instant updatedAt() {
+        return updatedAt;
+    }
+}
