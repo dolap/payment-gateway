@@ -16,8 +16,10 @@ services:
       retries: 10
 
   # Official Stripe API mock. Point StripeProvider's base URL at http://localhost:12111.
+  # Pinned: keep in sync with StripeProviderStripeMockIT. A floating tag lets a new release change behaviour
+  # (it validates requests against Stripe's OpenAPI spec) underneath us.
   stripe-mock:
-    image: stripe/stripe-mock:latest
+    image: stripe/stripe-mock:v0.207.0
     ports:
       - "12111:12111" # HTTP
       - "12112:12112" # HTTPS

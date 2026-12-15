@@ -3,119 +3,14 @@ package com.paymentgateway.payment;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.paymentgateway.testsupport.PostgresContainerSupport;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.function.IntFunction;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
-import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
-import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.jdbc.core.JdbcTemplate;
 
-/** End-to-end over real HTTP and real PostgreSQL. */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-class PaymentApiIT extends PostgresContainerSupport {
-
-    private static final String REPLAYED = "Idempotent-Replayed";
-    private static final int CONCURRENCY = 8;
-
-    @Autowired
-    TestRestTemplate rest;
-
-    @Autowired
-    JdbcTemplate jdbc;
-
-    @Autowired
-    ObjectMapper mapper;
-
-    @BeforeEach
-    void cleanTables() {
-        jdbc.execute("TRUNCATE payments, idempotency_keys");
-    }
-
-    // ---------- helpers ----------
-
-    private ResponseEntity<String> post(String path, String key, String jsonBody) {
-        HttpHeaders headers = new HttpHeaders();
-        if (key != null) {
-            headers.set("Idempotency-Key", key);
-        }
-        if (jsonBody != null) {
-            headers.setContentType(MediaType.APPLICATION_JSON);
-        }
-        return rest.exchange(path, HttpMethod.POST, new HttpEntity<>(jsonBody, headers), String.class);
-    }
-
-    private static String money(long amountMinor, String currency) {
-        return "{\"amountMinor\":" + amountMinor + ",\"currency\":\"" + currency + "\"}";
-    }
-
-    private static String newKey() {
-        return UUID.randomUUID().toString();
-    }
-
-    private JsonNode json(ResponseEntity<String> response) throws Exception {
-        return mapper.readTree(response.getBody());
-    }
-
-    private String createPayment(long amountMinor) throws Exception {
-        ResponseEntity<String> r = post("/payments", newKey(), money(amountMinor, "USD"));
-        assertThat(r.getStatusCode().value()).isEqualTo(201);
-        return json(r).get("id").asText();
-    }
-
-    private String createCapturedPayment(long amountMinor) throws Exception {
-        String id = createPayment(amountMinor);
-        assertThat(post("/payments/" + id + "/capture", newKey(), null).getStatusCode().value())
-                .isEqualTo(200);
-        return id;
-    }
-
-    private int count(String table) {
-        return jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class);
-    }
-
-    private List<ResponseEntity<String>> concurrently(int n, IntFunction<ResponseEntity<String>> call)
-            throws Exception {
-        ExecutorService pool = Executors.newFixedThreadPool(n);
-        try {
-            var ready = new CountDownLatch(n);
-            var go = new CountDownLatch(1);
-            List<Future<ResponseEntity<String>>> futures = new ArrayList<>();
-            for (int i = 0; i < n; i++) {
-                int index = i;
-                futures.add(pool.submit(() -> {
-                    ready.countDown();
-                    go.await();
-                    return call.apply(index);
-                }));
-            }
-            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
-            go.countDown(); // release every request at the same instant
-            List<ResponseEntity<String>> results = new ArrayList<>();
-            for (var f : futures) {
-                results.add(f.get(30, TimeUnit.SECONDS));
-            }
-            return results;
-        } finally {
-            pool.shutdownNow();
-        }
-    }
+/** The REST API and the Idempotency-Key contract, end to end. Provider failure modes: see PaymentCreateResilienceIT. */
+class PaymentApiIT extends AbstractApiIT {
 
     // ---------- endpoints ----------
 
@@ -123,18 +18,45 @@ class PaymentApiIT extends PostgresContainerSupport {
     class Endpoints {
 
         @Test
-        void createReturns201WithTheNewPayment() throws Exception {
-            ResponseEntity<String> r = post("/payments", newKey(), money(1050, "EUR"));
+        void createRoutesUsdToStripeAndForwardsTheClientsIdempotencyKey() throws Exception {
+            String key = newKey();
+
+            ResponseEntity<String> r = post("/payments", key, createBody(1050, "USD"));
 
             assertThat(r.getStatusCode().value()).isEqualTo(201);
             JsonNode body = json(r);
             assertThat(UUID.fromString(body.get("id").asText())).isNotNull();
-            // Until a provider exists, create authorizes immediately (see PaymentService.create).
             assertThat(body.get("status").asText()).isEqualTo("AUTHORIZED");
             assertThat(body.get("amountMinor").asLong()).isEqualTo(1050);
-            assertThat(body.get("currency").asText()).isEqualTo("EUR");
+            assertThat(body.get("currency").asText()).isEqualTo("USD");
             assertThat(body.get("refundedMinor").asLong()).isZero();
+            assertThat(body.get("provider").asText()).isEqualTo("stripe");
+            assertThat(body.get("providerReference").asText()).isEqualTo(STRIPE.chargeIdFor(key));
             assertThat(r.getHeaders().getFirst(REPLAYED)).isNull();
+            assertThat(STRIPE.requestKeys()).as("Stripe received our key").containsExactly(key);
+        }
+
+        @Test
+        void createRoutesEurToTheFakeBankByTheConfiguredRules() throws Exception {
+            ResponseEntity<String> r = post("/payments", newKey(), createBody(1050, "EUR"));
+
+            assertThat(r.getStatusCode().value()).isEqualTo(201);
+            JsonNode body = json(r);
+            assertThat(body.get("status").asText()).isEqualTo("AUTHORIZED");
+            assertThat(body.get("provider").asText()).isEqualTo("fake-bank");
+            assertThat(body.get("providerReference").asText()).startsWith("fb_");
+            assertThat(STRIPE.requestCount()).as("Stripe was not involved").isZero();
+        }
+
+        @Test
+        void thePaymentMethodTokenIsNeverStoredOrReturned() throws Exception {
+            ResponseEntity<String> r = post("/payments", newKey(), createBody(1000, "USD"));
+
+            assertThat(r.getBody()).doesNotContain("pm_card_visa");
+            assertThat(jdbc.queryForObject(
+                            "SELECT count(*) FROM idempotency_keys WHERE response_body LIKE '%pm_card_visa%'",
+                            Integer.class))
+                    .isZero();
         }
 
         @Test
@@ -145,6 +67,7 @@ class PaymentApiIT extends PostgresContainerSupport {
 
             assertThat(r.getStatusCode().value()).isEqualTo(200);
             assertThat(json(r).get("id").asText()).isEqualTo(id);
+            assertThat(json(r).get("provider").asText()).isEqualTo("stripe");
         }
 
         @Test
@@ -173,9 +96,10 @@ class PaymentApiIT extends PostgresContainerSupport {
 
         @Test
         void capturingAnUnknownPaymentIs404() {
-            ResponseEntity<String> r = post("/payments/" + UUID.randomUUID() + "/capture", newKey(), null);
-
-            assertThat(r.getStatusCode().value()).isEqualTo(404);
+            assertThat(post("/payments/" + UUID.randomUUID() + "/capture", newKey(), null)
+                            .getStatusCode()
+                            .value())
+                    .isEqualTo(404);
         }
 
         @Test
@@ -238,28 +162,33 @@ class PaymentApiIT extends PostgresContainerSupport {
     class IdempotencyContract {
 
         @Test
-        void duplicateRequestReturnsTheIdenticalResponseAndDoesNotRepeatTheWork() {
+        void duplicateRequestReturnsTheIdenticalResponseAndNeverCallsTheProviderAgain() {
             String key = newKey();
 
-            ResponseEntity<String> first = post("/payments", key, money(1000, "USD"));
-            ResponseEntity<String> second = post("/payments", key, money(1000, "USD"));
+            ResponseEntity<String> first = post("/payments", key, createBody(1000, "USD"));
+            ResponseEntity<String> second = post("/payments", key, createBody(1000, "USD"));
 
             assertThat(first.getStatusCode().value()).isEqualTo(201);
             assertThat(second.getStatusCode().value()).isEqualTo(201);
-            assertThat(second.getBody()).isEqualTo(first.getBody()); // same payment id, timestamps, everything
+            assertThat(second.getBody()).isEqualTo(first.getBody()); // same payment id, reference, timestamps
             assertThat(first.getHeaders().getFirst(REPLAYED)).isNull();
             assertThat(second.getHeaders().getFirst(REPLAYED)).isEqualTo("true");
             assertThat(count("payments")).isEqualTo(1);
             assertThat(count("idempotency_keys")).isEqualTo(1);
+            assertThat(STRIPE.requestCount()).as("the replay did not reach Stripe").isEqualTo(1);
+            assertThat(STRIPE.chargesCreated()).isEqualTo(1);
         }
 
         @Test
         void fieldOrderAndWhitespaceDoNotMakeItADifferentRequest() {
             String key = newKey();
 
-            ResponseEntity<String> first = post("/payments", key, "{\"amountMinor\":1000,\"currency\":\"USD\"}");
-            ResponseEntity<String> second =
-                    post("/payments", key, "{ \"currency\" : \"USD\",\n  \"amountMinor\" : 1000 }");
+            ResponseEntity<String> first = post(
+                    "/payments", key, "{\"amountMinor\":1000,\"currency\":\"USD\",\"paymentMethodToken\":\"pm_card_visa\"}");
+            ResponseEntity<String> second = post(
+                    "/payments",
+                    key,
+                    "{ \"paymentMethodToken\" : \"pm_card_visa\",\n \"currency\" : \"USD\", \"amountMinor\" : 1000 }");
 
             assertThat(second.getStatusCode().value()).isEqualTo(201);
             assertThat(second.getBody()).isEqualTo(first.getBody());
@@ -269,31 +198,37 @@ class PaymentApiIT extends PostgresContainerSupport {
         @Test
         void sameKeyWithADifferentBodyIs409AndCreatesNothing() throws Exception {
             String key = newKey();
-            ResponseEntity<String> first = post("/payments", key, money(1000, "USD"));
+            ResponseEntity<String> first = post("/payments", key, createBody(1000, "USD"));
 
-            ResponseEntity<String> second = post("/payments", key, money(2000, "USD"));
+            ResponseEntity<String> second = post("/payments", key, createBody(2000, "USD"));
 
             assertThat(second.getStatusCode().value()).isEqualTo(409);
             assertThat(json(second).get("code").asText()).isEqualTo("idempotency_key_reuse");
             assertThat(count("payments")).isEqualTo(1);
-            // The original request is still replayable afterwards.
-            ResponseEntity<String> replay = post("/payments", key, money(1000, "USD"));
-            assertThat(replay.getBody()).isEqualTo(first.getBody());
+            assertThat(STRIPE.requestCount()).isEqualTo(1);
+            assertThat(post("/payments", key, createBody(1000, "USD")).getBody()).isEqualTo(first.getBody());
         }
 
         @Test
-        void sameKeyWithADifferentCurrencyIs409() {
+        void sameKeyWithADifferentCurrencyOrTokenIs409() {
             String key = newKey();
-            post("/payments", key, money(1000, "USD"));
+            post("/payments", key, createBody(1000, "USD"));
 
-            assertThat(post("/payments", key, money(1000, "EUR")).getStatusCode().value())
+            assertThat(post("/payments", key, createBody(1000, "EUR")).getStatusCode().value())
+                    .isEqualTo(409);
+            assertThat(post(
+                                    "/payments",
+                                    key,
+                                    "{\"amountMinor\":1000,\"currency\":\"USD\",\"paymentMethodToken\":\"pm_other\"}")
+                            .getStatusCode()
+                            .value())
                     .isEqualTo(409);
         }
 
         @Test
         void sameKeyOnADifferentEndpointIs409() throws Exception {
             String key = newKey();
-            String id = json(post("/payments", key, money(1000, "USD"))).get("id").asText();
+            String id = json(post("/payments", key, createBody(1000, "USD"))).get("id").asText();
 
             ResponseEntity<String> r = post("/payments/" + id + "/capture", key, null);
 
@@ -335,8 +270,8 @@ class PaymentApiIT extends PostgresContainerSupport {
             ResponseEntity<String> replay = post("/payments/" + id + "/refund", key, money(300, "USD"));
 
             assertThat(json(replay).get("refundedMinor").asLong()).isEqualTo(300);
-            JsonNode current = json(rest.getForEntity("/payments/" + id, String.class));
-            assertThat(current.get("refundedMinor").asLong()).isEqualTo(300);
+            assertThat(json(rest.getForEntity("/payments/" + id, String.class)).get("refundedMinor").asLong())
+                    .isEqualTo(300);
         }
 
         @Test
@@ -362,9 +297,9 @@ class PaymentApiIT extends PostgresContainerSupport {
                             .getStatusCode()
                             .value())
                     .isEqualTo(409);
-            assertThat(count("idempotency_keys")).isEqualTo(1); // only the create's key
 
-            // ... so once the payment is captured, the same key and body can succeed.
+            // ... and the failed attempt left no lease behind, so the same key and body can succeed once the
+            // payment is captured, immediately.
             post("/payments/" + id + "/capture", newKey(), null);
             ResponseEntity<String> retry = post("/payments/" + id + "/refund", key, money(100, "USD"));
             assertThat(retry.getStatusCode().value()).isEqualTo(200);
@@ -376,7 +311,7 @@ class PaymentApiIT extends PostgresContainerSupport {
             String id = createPayment(1000);
             int paymentsBefore = count("payments");
 
-            assertThat(post("/payments", null, money(1000, "USD")).getStatusCode().value())
+            assertThat(post("/payments", null, createBody(1000, "USD")).getStatusCode().value())
                     .isEqualTo(400);
             assertThat(post("/payments/" + id + "/capture", null, null).getStatusCode().value())
                     .isEqualTo(400);
@@ -390,55 +325,44 @@ class PaymentApiIT extends PostgresContainerSupport {
 
         @Test
         void blankOrOversizedKeysAreRejected() {
-            assertThat(post("/payments", "   ", money(1000, "USD")).getStatusCode().value())
+            assertThat(post("/payments", "   ", createBody(1000, "USD")).getStatusCode().value())
                     .isEqualTo(400);
-            assertThat(post("/payments", "k".repeat(256), money(1000, "USD")).getStatusCode().value())
+            assertThat(post("/payments", "k".repeat(256), createBody(1000, "USD")).getStatusCode().value())
                     .isEqualTo(400);
-            assertThat(post("/payments", "k".repeat(255), money(1000, "USD")).getStatusCode().value())
+            assertThat(post("/payments", "k".repeat(255), createBody(1000, "USD")).getStatusCode().value())
                     .isEqualTo(201);
         }
 
         @Test
         void invalidRequestsAreRejectedBeforeTheKeyIsClaimed() {
-            assertThat(post("/payments", newKey(), money(0, "USD")).getStatusCode().value())
+            assertThat(post("/payments", newKey(), createBody(0, "USD")).getStatusCode().value())
                     .isEqualTo(400);
-            assertThat(post("/payments", newKey(), money(-5, "USD")).getStatusCode().value())
+            assertThat(post("/payments", newKey(), createBody(-5, "USD")).getStatusCode().value())
                     .isEqualTo(400);
-            assertThat(post("/payments", newKey(), money(100, "usd")).getStatusCode().value())
+            assertThat(post("/payments", newKey(), createBody(100, "usd")).getStatusCode().value())
                     .isEqualTo(400);
-            assertThat(post("/payments", newKey(), money(100, "ZZZ")).getStatusCode().value())
+            assertThat(post("/payments", newKey(), createBody(100, "ZZZ")).getStatusCode().value())
                     .isEqualTo(400);
             assertThat(post("/payments", newKey(), "{not json").getStatusCode().value())
+                    .isEqualTo(400);
+            // the payment method token is mandatory
+            assertThat(post("/payments", newKey(), money(100, "USD")).getStatusCode().value())
+                    .isEqualTo(400);
+            assertThat(post("/payments", newKey(), "{\"amountMinor\":100,\"currency\":\"USD\",\"paymentMethodToken\":\" \"}")
+                            .getStatusCode()
+                            .value())
                     .isEqualTo(400);
 
             assertThat(count("idempotency_keys")).isZero();
             assertThat(count("payments")).isZero();
+            assertThat(STRIPE.requestCount()).isZero();
         }
     }
 
-    // ---------- concurrency ----------
+    // ---------- concurrency (provider-free operations and key handling) ----------
 
     @Nested
     class Concurrency {
-
-        @Test
-        void concurrentDuplicateCreatesRunExactlyOnce() throws Exception {
-            String key = newKey();
-
-            List<ResponseEntity<String>> responses =
-                    concurrently(CONCURRENCY, i -> post("/payments", key, money(1000, "USD")));
-
-            assertThat(responses).allSatisfy(r -> assertThat(r.getStatusCode().value()).isEqualTo(201));
-            assertThat(responses.stream().map(ResponseEntity::getBody).distinct())
-                    .as("every caller gets the very same response").hasSize(1);
-            assertThat(responses.stream()
-                            .filter(r -> r.getHeaders().getFirst(REPLAYED) == null)
-                            .count())
-                    .as("exactly one request executed; the rest were replays")
-                    .isEqualTo(1);
-            assertThat(count("payments")).isEqualTo(1);
-            assertThat(count("idempotency_keys")).isEqualTo(1);
-        }
 
         @Test
         void concurrentDuplicateRefundsAreAppliedExactlyOnce() throws Exception {
@@ -448,8 +372,15 @@ class PaymentApiIT extends PostgresContainerSupport {
             List<ResponseEntity<String>> responses =
                     concurrently(CONCURRENCY, i -> post("/payments/" + id + "/refund", key, money(100, "USD")));
 
-            assertThat(responses).allSatisfy(r -> assertThat(r.getStatusCode().value()).isEqualTo(200));
-            assertThat(responses.stream().map(ResponseEntity::getBody).distinct()).hasSize(1);
+            // Duplicates that arrive while the first is running are told to retry (409), not queued.
+            assertThat(countWithStatus(responses, 200) + countWithStatus(responses, 409))
+                    .as("nothing but 200s and 409s").isEqualTo(CONCURRENCY);
+            assertThat(responses.stream()
+                            .filter(r -> r.getStatusCode().value() == 200 && r.getHeaders().getFirst(REPLAYED) == null)
+                            .count())
+                    .as("exactly one request did the work").isEqualTo(1);
+            assertThat(responses.stream().filter(r -> r.getStatusCode().value() == 200).map(ResponseEntity::getBody).distinct())
+                    .hasSize(1);
             long refunded = jdbc.queryForObject("SELECT refunded_minor FROM payments WHERE id = ?::uuid", Long.class, id);
             assertThat(refunded).as("refunded once, not %d times", CONCURRENCY).isEqualTo(100);
         }
@@ -459,13 +390,12 @@ class PaymentApiIT extends PostgresContainerSupport {
             String key = newKey();
 
             List<ResponseEntity<String>> responses =
-                    concurrently(CONCURRENCY, i -> post("/payments", key, money(1000 + i, "USD")));
+                    concurrently(CONCURRENCY, i -> post("/payments", key, createBody(1000 + i, "USD")));
 
-            assertThat(responses.stream().filter(r -> r.getStatusCode().value() == 201).count())
-                    .isEqualTo(1);
-            assertThat(responses.stream().filter(r -> r.getStatusCode().value() == 409).count())
-                    .isEqualTo(CONCURRENCY - 1);
+            assertThat(countWithStatus(responses, 201)).isEqualTo(1);
+            assertThat(countWithStatus(responses, 409)).isEqualTo(CONCURRENCY - 1);
             assertThat(count("payments")).isEqualTo(1);
+            assertThat(STRIPE.chargesCreated()).isEqualTo(1);
         }
 
         @Test
@@ -475,21 +405,21 @@ class PaymentApiIT extends PostgresContainerSupport {
             List<ResponseEntity<String>> responses =
                     concurrently(CONCURRENCY, i -> post("/payments/" + id + "/capture", newKey(), null));
 
-            assertThat(responses.stream().filter(r -> r.getStatusCode().value() == 200).count())
-                    .as("one capture wins").isEqualTo(1);
-            assertThat(responses.stream().filter(r -> r.getStatusCode().value() == 409).count())
+            assertThat(countWithStatus(responses, 200)).as("one capture wins").isEqualTo(1);
+            assertThat(countWithStatus(responses, 409))
                     .as("the others see CAPTURED and are rejected, not applied twice")
                     .isEqualTo(CONCURRENCY - 1);
         }
 
         @Test
-        void concurrentDistinctKeysCreateDistinctPayments() throws Exception {
+        void concurrentDistinctKeysCreateDistinctPaymentsAndOneChargeEach() throws Exception {
             List<ResponseEntity<String>> responses =
-                    concurrently(CONCURRENCY, i -> post("/payments", newKey(), money(1000, "USD")));
+                    concurrently(CONCURRENCY, i -> post("/payments", newKey(), createBody(1000, "USD")));
 
-            assertThat(responses).allSatisfy(r -> assertThat(r.getStatusCode().value()).isEqualTo(201));
+            assertThat(countWithStatus(responses, 201)).isEqualTo(CONCURRENCY);
             assertThat(count("payments")).isEqualTo(CONCURRENCY);
             assertThat(count("idempotency_keys")).isEqualTo(CONCURRENCY);
+            assertThat(STRIPE.chargesCreated()).isEqualTo(CONCURRENCY);
         }
     }
 }

@@ -29,7 +29,7 @@ class PaymentTest {
 
     /** Every mutating operation, with the statuses it is valid from and where it ends up. */
     enum Action {
-        AUTHORIZE(p -> p.authorize(T1), Map.of(CREATED, AUTHORIZED)),
+        AUTHORIZE(p -> p.authorize("pi_new", T1), Map.of(CREATED, AUTHORIZED)),
         CAPTURE(p -> p.capture(T1), Map.of(AUTHORIZED, CAPTURED)),
         CANCEL(p -> p.cancel(T1), Map.of(CREATED, CANCELED, AUTHORIZED, CANCELED)),
         FAIL(p -> p.fail("provider_timeout", T1), Map.of(CREATED, FAILED, AUTHORIZED, FAILED)),
@@ -96,11 +96,13 @@ class PaymentTest {
 
         @Test
         void startsCreatedWithNothingRefunded() {
-            Payment p = Payment.create(AMOUNT, T0);
+            Payment p = Payment.create(AMOUNT, "stripe", T0);
 
             assertThat(p.id()).isNotNull();
             assertThat(p.status()).isEqualTo(CREATED);
             assertThat(p.amount()).isEqualTo(AMOUNT);
+            assertThat(p.provider()).isEqualTo("stripe");
+            assertThat(p.providerReference()).isNull();
             assertThat(p.refundedAmount()).isEqualTo(Money.of(0, "USD"));
             assertThat(p.failureReason()).isNull();
             assertThat(p.createdAt()).isEqualTo(T0);
@@ -109,13 +111,20 @@ class PaymentTest {
 
         @Test
         void eachPaymentGetsItsOwnId() {
-            assertThat(Payment.create(AMOUNT, T0).id()).isNotEqualTo(Payment.create(AMOUNT, T0).id());
+            assertThat(Payment.create(AMOUNT, "stripe", T0).id())
+                    .isNotEqualTo(Payment.create(AMOUNT, "stripe", T0).id());
         }
 
         @Test
         void rejectsZeroAmount() {
-            assertThatThrownBy(() -> Payment.create(Money.of(0, "USD"), T0))
+            assertThatThrownBy(() -> Payment.create(Money.of(0, "USD"), "stripe", T0))
                     .isInstanceOf(IllegalArgumentException.class);
+        }
+
+        @Test
+        void requiresAProvider() {
+            assertThatThrownBy(() -> Payment.create(AMOUNT, " ", T0)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> Payment.create(AMOUNT, null, T0)).isInstanceOf(IllegalArgumentException.class);
         }
     }
 
@@ -126,10 +135,46 @@ class PaymentTest {
         void transitionsUpdateUpdatedAtButNeverCreatedAt() {
             Payment p = paymentIn(CREATED);
 
-            p.authorize(T1);
+            p.authorize("pi_new", T1);
 
             assertThat(p.createdAt()).isEqualTo(T0);
             assertThat(p.updatedAt()).isEqualTo(T1);
+        }
+    }
+
+    @Nested
+    class Authorization {
+
+        @Test
+        void recordsTheProviderReference() {
+            Payment p = paymentIn(CREATED);
+
+            p.authorize("pi_123", T1);
+
+            assertThat(p.status()).isEqualTo(AUTHORIZED);
+            assertThat(p.providerReference()).isEqualTo("pi_123");
+            assertThat(p.provider()).isEqualTo("stripe"); // unchanged: fixed at creation
+        }
+
+        @Test
+        void requiresAReferenceAndStaysCreatedWithoutOne() {
+            Payment p = paymentIn(CREATED);
+
+            assertThatThrownBy(() -> p.authorize(" ", T1)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> p.authorize(null, T1)).isInstanceOf(IllegalArgumentException.class);
+
+            assertThat(p.status()).isEqualTo(CREATED);
+            assertThat(p.providerReference()).isNull();
+        }
+
+        @Test
+        void aRejectedAuthorizeDoesNotOverwriteTheReference() {
+            Payment p = paymentIn(AUTHORIZED); // reference "pi_fixture"
+
+            assertThatThrownBy(() -> p.authorize("pi_other", T1))
+                    .isInstanceOf(InvalidPaymentStateTransitionException.class);
+
+            assertThat(p.providerReference()).isEqualTo("pi_fixture");
         }
     }
 

@@ -48,6 +48,8 @@ class PaymentRepositoryIT extends PostgresContainerSupport {
         assertThat(loaded.amount()).isEqualTo(AMOUNT);
         assertThat(loaded.refundedAmount()).isEqualTo(saved.refundedAmount());
         assertThat(loaded.failureReason()).isEqualTo(saved.failureReason());
+        assertThat(loaded.provider()).isEqualTo("stripe");
+        assertThat(loaded.providerReference()).isEqualTo(saved.providerReference());
         assertThat(loaded.createdAt()).isEqualTo(T0);
         assertThat(loaded.updatedAt()).isEqualTo(T0);
         assertThat(loaded.version()).isNotNull();
@@ -55,7 +57,7 @@ class PaymentRepositoryIT extends PostgresContainerSupport {
 
     @Test
     void storesMoneyAsMinorUnitsAndIsoCode() {
-        Payment saved = repository.saveAndFlush(Payment.create(Money.of(1050, "EUR"), T0));
+        Payment saved = repository.saveAndFlush(Payment.create(Money.of(1050, "EUR"), "fake-bank", T0));
 
         var row = jdbc.queryForMap("SELECT amount_minor, currency FROM payments WHERE id = ?", saved.id());
 
@@ -67,10 +69,33 @@ class PaymentRepositoryIT extends PostgresContainerSupport {
         Payment p = repository.saveAndFlush(paymentIn(PaymentStatus.CREATED));
         long v0 = p.version();
 
-        p.authorize(PaymentFixtures.T1);
+        p.authorize("pi_1", PaymentFixtures.T1);
         repository.saveAndFlush(p);
 
         assertThat(p.version()).isGreaterThan(v0);
+    }
+
+    @Test
+    void theProviderIsOnlyKnownAfterCreationAndTheReferenceAfterAuthorization() {
+        Payment created = repository.saveAndFlush(paymentIn(PaymentStatus.CREATED));
+        Payment authorized = repository.saveAndFlush(paymentIn(PaymentStatus.AUTHORIZED));
+        em.clear();
+
+        assertThat(repository.findById(created.id()).orElseThrow().providerReference()).isNull();
+        assertThat(repository.findById(authorized.id()).orElseThrow().providerReference())
+                .isEqualTo(PaymentFixtures.REFERENCE);
+    }
+
+    @Test
+    void databaseRejectsAProviderReferenceWithoutAProvider() {
+        assertThatThrownBy(() -> jdbc.update(
+                        "INSERT INTO payments (id, status, amount_minor, currency, refunded_minor, provider,"
+                                + " provider_reference, version, created_at, updated_at)"
+                                + " VALUES (?, 'AUTHORIZED', 1000, 'USD', 0, NULL, 'pi_1', 0, ?, ?)",
+                        UUID.randomUUID(),
+                        Timestamp.from(T0),
+                        Timestamp.from(T0)))
+                .isInstanceOf(DataIntegrityViolationException.class);
     }
 
     // --- DB constraints: rows the domain model could never produce must still be refused ---

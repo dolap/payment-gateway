@@ -42,7 +42,13 @@ public class PaymentController {
             @Valid @RequestBody CreatePaymentRequest body,
             HttpServletRequest request) {
         Money amount = body.toMoney();
-        return respond(idempotent(key, request, body, () -> created(payments.create(amount))));
+        return respond(idempotency.execute(
+                key,
+                request.getMethod(),
+                request.getRequestURI(),
+                body,
+                PaymentResponse.class,
+                payments.createOperation(amount, body.paymentMethodToken())));
     }
 
     @PostMapping("/{id}/capture")
@@ -76,10 +82,6 @@ public class PaymentController {
             Supplier<IdempotentResponse<PaymentResponse>> action) {
         return idempotency.execute(
                 key, request.getMethod(), request.getRequestURI(), body, PaymentResponse.class, action);
-    }
-
-    private static IdempotentResponse<PaymentResponse> created(Payment p) {
-        return IdempotentResponse.of(201, PaymentResponse.from(p));
     }
 
     private static IdempotentResponse<PaymentResponse> ok(Payment p) {

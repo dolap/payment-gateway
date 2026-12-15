@@ -14,6 +14,29 @@ spring:
   flyway:
     enabled: true
 
+gateway:
+  idempotency:
+    # How long one attempt owns an in-flight Idempotency-Key. Keep it well above the longest provider call
+    # (connect + read timeout below): a lease that expires mid-call lets a retry take the key over early.
+    lease-duration: ${IDEMPOTENCY_LEASE_DURATION:60s}
+  providers:
+    stripe:
+      # stripe-mock locally; https://api.stripe.com with a test-mode key for real Stripe.
+      base-url: ${STRIPE_BASE_URL:http://localhost:12111}
+      api-key: ${STRIPE_API_KEY} # no default: secrets come from the environment only
+      connect-timeout: 2s
+      read-timeout: 10s
+    fake-bank:
+      min-latency: ${FAKE_BANK_MIN_LATENCY:50ms}
+      max-latency: ${FAKE_BANK_MAX_LATENCY:300ms}
+      failure-rate: ${FAKE_BANK_FAILURE_RATE:0.1}
+  routing:
+    # Sample rules: first the explicit currencies, otherwise the default provider.
+    default-provider: stripe
+    rules:
+      - currencies: [EUR, GBP]
+        provider: fake-bank
+
 management:
   endpoints:
     web:

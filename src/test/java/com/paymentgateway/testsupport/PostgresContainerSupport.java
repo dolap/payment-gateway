@@ -23,5 +23,7 @@ public abstract class PostgresContainerSupport {
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
+        // Required by the app config (it never has a default); a dummy is fine, no test calls Stripe.
+        registry.add("gateway.providers.stripe.api-key", () -> "sk_test_mock");
     }
 }

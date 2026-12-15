@@ -10,6 +10,8 @@ public record PaymentResponse(
         String currency,
         long refundedMinor,
         String failureReason,
+        String provider,
+        String providerReference,
         Instant createdAt,
         Instant updatedAt) {
 
@@ -21,6 +23,8 @@ public record PaymentResponse(
                 p.amount().currency().getCurrencyCode(),
                 p.refundedAmount().minorUnits(),
                 p.failureReason(),
+                p.provider(),
+                p.providerReference(),
                 p.createdAt(),
                 p.updatedAt());
     }

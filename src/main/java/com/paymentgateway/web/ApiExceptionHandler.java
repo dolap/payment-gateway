@@ -1,10 +1,12 @@
 package com.paymentgateway.web;
 
 import com.paymentgateway.idempotency.IdempotencyKeyReuseException;
+import com.paymentgateway.idempotency.IdempotentRequestInProgressException;
 import com.paymentgateway.payment.InvalidPaymentRequestException;
 import com.paymentgateway.payment.InvalidPaymentStateTransitionException;
 import com.paymentgateway.payment.PaymentDomainException;
 import com.paymentgateway.payment.PaymentNotFoundException;
+import com.paymentgateway.provider.ProviderUnavailableException;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -47,6 +49,24 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(IdempotencyKeyReuseException.class)
     ResponseEntity<ProblemDetail> keyReuse(IdempotencyKeyReuseException e) {
         return problem(HttpStatus.CONFLICT, "idempotency_key_reuse", e.getMessage());
+    }
+
+    /** Same key, same request, but another attempt still owns it. Retry later with the same key. */
+    @ExceptionHandler(IdempotentRequestInProgressException.class)
+    ResponseEntity<ProblemDetail> requestInProgress(IdempotentRequestInProgressException e) {
+        return problem(HttpStatus.CONFLICT, "idempotency_request_in_progress", e.getMessage());
+    }
+
+    /**
+     * The provider could not be reached or did not answer in time. The payment may or may not have been
+     * authorized there; retrying with the same Idempotency-Key is safe and resolves it.
+     */
+    @ExceptionHandler(ProviderUnavailableException.class)
+    ResponseEntity<ProblemDetail> providerUnavailable(ProviderUnavailableException e) {
+        return problem(
+                HttpStatus.SERVICE_UNAVAILABLE,
+                "provider_unavailable",
+                "The payment provider is unavailable; retry with the same Idempotency-Key");
     }
 
     /** Backstop for the @Version check; the row lock normally serialises concurrent changes first. */

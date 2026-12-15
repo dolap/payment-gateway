@@ -48,6 +48,14 @@ public class Payment {
     @Column(name = "failure_reason", length = MAX_FAILURE_REASON_LENGTH)
     private String failureReason;
 
+    /** Provider chosen by routing when the payment was created; fixed for its lifetime. */
+    @Column(length = 32)
+    private String provider;
+
+    /** The provider's id for this payment (e.g. Stripe pi_...). Set when the provider authorizes it. */
+    @Column(name = "provider_reference", length = 255)
+    private String providerReference;
+
     /** Optimistic lock: concurrent updates to one payment fail instead of overwriting each other. */
     @Version
     private Long version;
@@ -61,25 +69,34 @@ public class Payment {
     /** For JPA only. */
     protected Payment() {}
 
-    private Payment(UUID id, Money amount, Instant now) {
+    private Payment(UUID id, Money amount, String provider, Instant now) {
         this.id = id;
         this.amount = amount;
+        this.provider = provider;
         this.status = PaymentStatus.CREATED;
         this.createdAt = now;
         this.updatedAt = now;
     }
 
-    public static Payment create(Money amount, Instant now) {
+    public static Payment create(Money amount, String provider, Instant now) {
         Objects.requireNonNull(amount, "amount");
         Objects.requireNonNull(now, "now");
+        if (provider == null || provider.isBlank()) {
+            throw new IllegalArgumentException("A payment needs a provider");
+        }
         if (amount.isZero()) {
             throw new IllegalArgumentException("Payment amount must be positive");
         }
-        return new Payment(UUID.randomUUID(), amount, now);
+        return new Payment(UUID.randomUUID(), amount, provider, now);
     }
 
-    public void authorize(Instant now) {
+    /** @param providerReference the provider's id for the authorization, needed for later capture/refund */
+    public void authorize(String providerReference, Instant now) {
+        if (providerReference == null || providerReference.isBlank()) {
+            throw new IllegalArgumentException("A provider reference is required to authorize");
+        }
         transitionTo(PaymentStatus.AUTHORIZED, now);
+        this.providerReference = providerReference;
     }
 
     public void capture(Instant now) {
@@ -153,6 +170,14 @@ public class Payment {
 
     public String failureReason() {
         return failureReason;
+    }
+
+    public String provider() {
+        return provider;
+    }
+
+    public String providerReference() {
+        return providerReference;
     }
 
     public Long version() {
