@@ -1,0 +1,25 @@
+spring:
+  application:
+    name: payment-gateway
+  datasource:
+    # No defaults for credentials: they come from the environment (see .env.example).
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/payment_gateway}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+  jpa:
+    open-in-view: false
+    hibernate:
+      # Schema is owned by Flyway; Hibernate only validates it.
+      ddl-auto: validate
+  flyway:
+    enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
