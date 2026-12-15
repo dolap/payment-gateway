@@ -9,7 +9,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.ResponseEntity;
 
@@ -23,31 +22,6 @@ class PaymentCreateResilienceIT extends AbstractApiIT {
     private static final String BODY = createBody(1000, "USD");
 
     // ---------- helpers ----------
-
-    private void awaitTrue(String what, BooleanSupplier condition) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (!condition.getAsBoolean()) {
-            if (System.nanoTime() > deadline) {
-                throw new AssertionError("Timed out waiting for: " + what);
-            }
-            Thread.sleep(25);
-        }
-    }
-
-    private String keyStatus(String key) {
-        return jdbc.queryForObject("SELECT status FROM idempotency_keys WHERE idempotency_key = ?", String.class, key);
-    }
-
-    private int keyAttempt(String key) {
-        return jdbc.queryForObject("SELECT attempt FROM idempotency_keys WHERE idempotency_key = ?", Integer.class, key);
-    }
-
-    private boolean leaseHeld(String key) {
-        return jdbc.queryForObject(
-                "SELECT coalesce(locked_until > clock_timestamp(), false) FROM idempotency_keys WHERE idempotency_key = ?",
-                Boolean.class,
-                key);
-    }
 
     private Map<String, Object> onlyPayment() {
         List<Map<String, Object>> rows =

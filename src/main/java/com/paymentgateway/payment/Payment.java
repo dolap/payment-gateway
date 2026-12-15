@@ -56,6 +56,13 @@ public class Payment {
     @Column(name = "provider_reference", length = 255)
     private String providerReference;
 
+    /**
+     * A capture or refund reserved but not yet confirmed by the provider, or null. At most one at a
+     * time, so concurrent requests cannot both send money-moving calls for the same payment.
+     */
+    @Column(name = "pending_operation", length = 16)
+    private String pendingOperation;
+
     /** Optimistic lock: concurrent updates to one payment fail instead of overwriting each other. */
     @Version
     private Long version;
@@ -101,6 +108,37 @@ public class Payment {
 
     public void capture(Instant now) {
         transitionTo(PaymentStatus.CAPTURED, now);
+        this.pendingOperation = null;
+    }
+
+    /**
+     * Reserves the right to send a capture to the provider. Validates now, before anything leaves the
+     * system, so a capture that can never be applied is not sent.
+     */
+    public void beginCapture() {
+        requireNoPendingOperation();
+        if (!status.canTransitionTo(PaymentStatus.CAPTURED)) {
+            throw new InvalidPaymentStateTransitionException(id, status, PaymentStatus.CAPTURED);
+        }
+        this.pendingOperation = "CAPTURE";
+    }
+
+    /** Reserves the right to send this refund to the provider, after the same checks refund() makes. */
+    public void beginRefund(Money refund) {
+        requireNoPendingOperation();
+        checkRefundable(refund);
+        this.pendingOperation = "REFUND";
+    }
+
+    /** The provider declined the reserved operation: nothing changed at the provider, so free the payment. */
+    public void abandonPendingOperation() {
+        this.pendingOperation = null;
+    }
+
+    private void requireNoPendingOperation() {
+        if (pendingOperation != null) {
+            throw new PaymentOperationInProgressException(id, pendingOperation);
+        }
     }
 
     public void cancel(Instant now) {
@@ -126,6 +164,14 @@ public class Payment {
      * REFUNDED once everything is refunded, PARTIALLY_REFUNDED before that.
      */
     public void refund(Money refund, Instant now) {
+        Money totalRefunded = checkRefundable(refund);
+        transitionTo(totalRefunded.equals(amount) ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED, now);
+        this.refundedMinor = totalRefunded.minorUnits();
+        this.pendingOperation = null;
+    }
+
+    /** @return the total that would be refunded once this refund is applied */
+    private Money checkRefundable(Money refund) {
         Objects.requireNonNull(refund, "refund");
         // Status first: refunding a payment that was never captured is a state error, not an amount error.
         if (!status.canTransitionTo(PaymentStatus.PARTIALLY_REFUNDED)) {
@@ -139,8 +185,7 @@ public class Payment {
             throw new InvalidRefundException("Refund of " + refund + " exceeds the refundable amount of "
                     + amount.subtract(refundedAmount()) + " on payment " + id);
         }
-        transitionTo(totalRefunded.equals(amount) ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED, now);
-        this.refundedMinor = totalRefunded.minorUnits();
+        return totalRefunded;
     }
 
     private void transitionTo(PaymentStatus target, Instant now) {
@@ -178,6 +223,11 @@ public class Payment {
 
     public String providerReference() {
         return providerReference;
+    }
+
+    /** "CAPTURE" or "REFUND" while one is awaiting the provider, otherwise null. */
+    public String pendingOperation() {
+        return pendingOperation;
     }
 
     public Long version() {

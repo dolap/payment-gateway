@@ -7,7 +7,6 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import java.util.UUID;
-import java.util.function.Supplier;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -56,7 +55,8 @@ public class PaymentController {
             @RequestHeader(IDEMPOTENCY_KEY_HEADER) @NotBlank @Size(max = 255) String key,
             @PathVariable UUID id,
             HttpServletRequest request) {
-        return respond(idempotent(key, request, null, () -> ok(payments.capture(id))));
+        return respond(idempotency.execute(
+                key, request.getMethod(), request.getRequestURI(), null, PaymentResponse.class, payments.captureOperation(id)));
     }
 
     @PostMapping("/{id}/refund")
@@ -66,26 +66,14 @@ public class PaymentController {
             @Valid @RequestBody RefundRequest body,
             HttpServletRequest request) {
         Money amount = body.toMoney();
-        return respond(idempotent(key, request, body, () -> ok(payments.refund(id, amount))));
+        return respond(idempotency.execute(
+                key, request.getMethod(), request.getRequestURI(), body, PaymentResponse.class, payments.refundOperation(id, amount)));
     }
 
     /** Reads are naturally idempotent, so no key is needed. */
     @GetMapping("/{id}")
     public PaymentResponse get(@PathVariable UUID id) {
         return PaymentResponse.from(payments.get(id));
-    }
-
-    private IdempotentResponse<PaymentResponse> idempotent(
-            String key,
-            HttpServletRequest request,
-            Object body,
-            Supplier<IdempotentResponse<PaymentResponse>> action) {
-        return idempotency.execute(
-                key, request.getMethod(), request.getRequestURI(), body, PaymentResponse.class, action);
-    }
-
-    private static IdempotentResponse<PaymentResponse> ok(Payment p) {
-        return IdempotentResponse.of(200, PaymentResponse.from(p));
     }
 
     private static ResponseEntity<PaymentResponse> respond(IdempotentResponse<PaymentResponse> response) {

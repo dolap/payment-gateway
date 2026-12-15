@@ -201,6 +201,36 @@ class StripeProviderWireMockTest {
                         ProviderResult.Declined.class, d -> assertThat(d.code()).isEqualTo("refund_failed"));
     }
 
+    // ---------------- "already done" answers ----------------
+
+    @Test
+    void capturingSomethingAlreadyCapturedIsATypedDeclineNotARejection() {
+        stub(Op.CAPTURE, 400, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"payment_intent_unexpected_state\"}}");
+
+        assertThat(Op.CAPTURE.callOn(provider))
+                .isInstanceOfSatisfying(ProviderResult.Declined.class,
+                        d -> assertThat(d.code()).isEqualTo(ProviderResult.Declined.ALREADY_CAPTURED));
+    }
+
+    @Test
+    void refundingSomethingAlreadyFullyRefundedIsATypedDeclineNotARejection() {
+        stub(Op.REFUND, 400, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"charge_already_refunded\"}}");
+
+        assertThat(Op.REFUND.callOn(provider))
+                .isInstanceOfSatisfying(ProviderResult.Declined.class,
+                        d -> assertThat(d.code()).isEqualTo(ProviderResult.Declined.ALREADY_REFUNDED));
+    }
+
+    @Test
+    void theSameCodesOnTheWrongOperationRemainRejections() {
+        // "unexpected state" while authorizing is not "already captured": it must not be reconciled away.
+        stub(Op.AUTHORIZE, 400, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"payment_intent_unexpected_state\"}}");
+        stub(Op.REFUND, 400, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"payment_intent_unexpected_state\"}}");
+
+        assertThatThrownBy(() -> Op.AUTHORIZE.callOn(provider)).isInstanceOf(ProviderRejectedException.class);
+        assertThatThrownBy(() -> Op.REFUND.callOn(provider)).isInstanceOf(ProviderRejectedException.class);
+    }
+
     // ---------------- 4xx ----------------
 
     @ParameterizedTest(name = "{0}: card error (402) is a decline, not an error")

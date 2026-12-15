@@ -6,6 +6,7 @@ import com.paymentgateway.payment.InvalidPaymentRequestException;
 import com.paymentgateway.payment.InvalidPaymentStateTransitionException;
 import com.paymentgateway.payment.PaymentDomainException;
 import com.paymentgateway.payment.PaymentNotFoundException;
+import com.paymentgateway.payment.PaymentOperationInProgressException;
 import com.paymentgateway.provider.ProviderUnavailableException;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.http.HttpStatus;
@@ -38,6 +39,12 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(InvalidPaymentStateTransitionException.class)
     ResponseEntity<ProblemDetail> invalidTransition(InvalidPaymentStateTransitionException e) {
         return problem(HttpStatus.CONFLICT, "invalid_state_transition", e.getMessage());
+    }
+
+    /** A different capture or refund of this payment is still awaiting the provider. Retry shortly. */
+    @ExceptionHandler(PaymentOperationInProgressException.class)
+    ResponseEntity<ProblemDetail> paymentOperationInProgress(PaymentOperationInProgressException e) {
+        return problem(HttpStatus.CONFLICT, "payment_operation_in_progress", e.getMessage());
     }
 
     /** Remaining business-rule violations: over-refund, currency mismatch, ... */

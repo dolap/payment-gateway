@@ -22,6 +22,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.IntFunction;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -57,6 +58,11 @@ abstract class AbstractApiIT extends PostgresContainerSupport {
 
     /** When set, the next Stripe authorize completes at Stripe and then the "process dies". */
     static final AtomicBoolean CRASH_AFTER_NEXT_AUTHORIZE = new AtomicBoolean();
+
+    /** Likewise for the next Stripe capture / refund. */
+    static final AtomicBoolean CRASH_AFTER_NEXT_CAPTURE = new AtomicBoolean();
+
+    static final AtomicBoolean CRASH_AFTER_NEXT_REFUND = new AtomicBoolean();
 
     @DynamicPropertySource
     static void apiProperties(DynamicPropertyRegistry registry) {
@@ -95,7 +101,11 @@ abstract class AbstractApiIT extends PostgresContainerSupport {
 
         @Override
         public ProviderResult capture(CaptureRequest request) {
-            return delegate.capture(request);
+            ProviderResult result = delegate.capture(request);
+            if (CRASH_AFTER_NEXT_CAPTURE.compareAndSet(true, false)) {
+                throw new SimulatedCrash();
+            }
+            return result;
         }
 
         @Override
@@ -105,7 +115,11 @@ abstract class AbstractApiIT extends PostgresContainerSupport {
 
         @Override
         public ProviderResult refund(RefundRequest request) {
-            return delegate.refund(request);
+            ProviderResult result = delegate.refund(request);
+            if (CRASH_AFTER_NEXT_REFUND.compareAndSet(true, false)) {
+                throw new SimulatedCrash();
+            }
+            return result;
         }
     }
 
@@ -136,6 +150,8 @@ abstract class AbstractApiIT extends PostgresContainerSupport {
         jdbc.execute("TRUNCATE payments, idempotency_keys");
         STRIPE.reset();
         CRASH_AFTER_NEXT_AUTHORIZE.set(false);
+        CRASH_AFTER_NEXT_CAPTURE.set(false);
+        CRASH_AFTER_NEXT_REFUND.set(false);
     }
 
     // ---------- helpers ----------
@@ -182,6 +198,37 @@ abstract class AbstractApiIT extends PostgresContainerSupport {
         assertThat(post("/payments/" + id + "/capture", newKey(), null).getStatusCode().value())
                 .isEqualTo(200);
         return id;
+    }
+
+    void awaitTrue(String what, BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("Timed out waiting for: " + what);
+            }
+            Thread.sleep(25);
+        }
+    }
+
+    String keyStatus(String key) {
+        return jdbc.queryForObject("SELECT status FROM idempotency_keys WHERE idempotency_key = ?", String.class, key);
+    }
+
+    int keyAttempt(String key) {
+        return jdbc.queryForObject("SELECT attempt FROM idempotency_keys WHERE idempotency_key = ?", Integer.class, key);
+    }
+
+    boolean leaseHeld(String key) {
+        return jdbc.queryForObject(
+                "SELECT coalesce(locked_until > clock_timestamp(), false) FROM idempotency_keys WHERE idempotency_key = ?",
+                Boolean.class,
+                key);
+    }
+
+    /** status, refunded_minor and pending_operation of one payment, straight from the database. */
+    java.util.Map<String, Object> row(String paymentId) {
+        return jdbc.queryForMap(
+                "SELECT status, refunded_minor, pending_operation FROM payments WHERE id = ?::uuid", paymentId);
     }
 
     int count(String table) {

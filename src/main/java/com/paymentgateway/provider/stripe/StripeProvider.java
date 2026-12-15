@@ -183,12 +183,36 @@ public class StripeProvider implements PaymentProvider {
         if (status == 409 || status == 429 || status >= 500) {
             throw new ProviderUnavailableException(NAME, operation + " failed with HTTP " + status);
         }
+        String stripeCode = parseOrNull(raw.body()).path("error").path("code").asText(null);
+        ProviderResult alreadyDone = alreadyDone(operation, status, stripeCode);
+        if (alreadyDone != null) {
+            return alreadyDone;
+        }
         String errorCode = firstNonBlank(
-                parseOrNull(raw.body()).path("error").path("code").asText(null),
-                parseOrNull(raw.body()).path("error").path("type").asText(null));
+                stripeCode, parseOrNull(raw.body()).path("error").path("type").asText(null));
         throw new ProviderRejectedException(
                 NAME, operation + " rejected with HTTP " + status + (errorCode != null ? " (" + errorCode + ")" : ""),
                 status, errorCode);
+    }
+
+    /**
+     * Stripe answers 400 when the object has already moved on: a capture of something already captured,
+     * a refund of something already fully refunded. That is a definite, meaningful answer about the
+     * payment's state, not a malformed request, so it is reported as a typed decline the caller can
+     * reconcile rather than as a rejection.
+     */
+    private static ProviderResult alreadyDone(String operation, int status, String stripeCode) {
+        if (status != 400 || stripeCode == null) {
+            return null;
+        }
+        if (operation.equals("capture")
+                && (stripeCode.equals("charge_already_captured") || stripeCode.equals("payment_intent_unexpected_state"))) {
+            return new ProviderResult.Declined(ProviderResult.Declined.ALREADY_CAPTURED, "The payment is already captured");
+        }
+        if (operation.equals("refund") && stripeCode.equals("charge_already_refunded")) {
+            return new ProviderResult.Declined(ProviderResult.Declined.ALREADY_REFUNDED, "The payment is already fully refunded");
+        }
+        return null;
     }
 
     private Raw send(

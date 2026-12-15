@@ -20,6 +20,13 @@ public sealed interface ProviderResult {
      * @param message human-readable explanation; safe to show, contains no sensitive data
      */
     record Declined(String code, String message) implements ProviderResult {
+
+        /** The provider reports the payment is already captured: our state is behind its. */
+        public static final String ALREADY_CAPTURED = "already_captured";
+
+        /** The provider reports the payment is already fully refunded. */
+        public static final String ALREADY_REFUNDED = "already_refunded";
+
         public Declined {
             Objects.requireNonNull(code, "code");
             Objects.requireNonNull(message, "message");

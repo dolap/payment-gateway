@@ -10,10 +10,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A tiny stand-in for Stripe's {@code POST /v1/payment_intents} with <b>real idempotency semantics</b>:
@@ -39,9 +41,14 @@ public final class FakeStripeServer {
     private final List<String> requestKeys = Collections.synchronizedList(new ArrayList<>());
     private final AtomicInteger charges = new AtomicInteger();
     private final AtomicInteger failuresRemaining = new AtomicInteger();
+    private final AtomicInteger captures = new AtomicInteger();
+    private final AtomicInteger refunds = new AtomicInteger();
+    private final AtomicLong refundedMinor = new AtomicLong();
+    private final Set<String> capturedIntents = ConcurrentHashMap.newKeySet();
 
     private volatile long responseDelayMillis;
     private volatile int failureStatus;
+    private volatile String failureCode = "simulated";
     private volatile String declineCode;
 
     public FakeStripeServer() {
@@ -50,7 +57,8 @@ public final class FakeStripeServer {
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }
-        server.createContext("/v1/payment_intents", this::handle);
+        server.createContext("/v1/payment_intents", this::handle); // create and capture
+        server.createContext("/v1/refunds", this::handle);
         server.setExecutor(executor);
         server.start();
     }
@@ -71,7 +79,13 @@ public final class FakeStripeServer {
 
     /** Fail the next {@code count} requests with {@code status}, before creating anything. */
     public void failNext(int count, int status) {
+        failNext(count, status, "simulated");
+    }
+
+    /** As {@link #failNext(int, int)}, with the Stripe error code in the body (e.g. charge_already_refunded). */
+    public void failNext(int count, int status, String errorCode) {
         this.failureStatus = status;
+        this.failureCode = errorCode;
         this.failuresRemaining.set(count);
     }
 
@@ -84,6 +98,10 @@ public final class FakeStripeServer {
         responsesByKey.clear();
         requestKeys.clear();
         charges.set(0);
+        captures.set(0);
+        refunds.set(0);
+        refundedMinor.set(0);
+        capturedIntents.clear();
         failuresRemaining.set(0);
         responseDelayMillis = 0;
         failureStatus = 0;
@@ -95,6 +113,21 @@ public final class FakeStripeServer {
     /** Charges actually created: the number that must never exceed one per payment. */
     public int chargesCreated() {
         return charges.get();
+    }
+
+    /** Captures actually applied: must never exceed one per payment. */
+    public int capturesApplied() {
+        return captures.get();
+    }
+
+    /** Refunds actually created, however many requests arrived. */
+    public int refundsCreated() {
+        return refunds.get();
+    }
+
+    /** Sum of every refund created: must never exceed what was captured. */
+    public long refundedMinorTotal() {
+        return refundedMinor.get();
     }
 
     /** Idempotency keys of every request received, in arrival order, duplicates included. */
@@ -126,17 +159,18 @@ public final class FakeStripeServer {
                 respond(exchange, 405, "{\"error\":{\"type\":\"invalid_request_error\"}}");
                 return;
             }
-            exchange.getRequestBody().readAllBytes();
+            String path = exchange.getRequestURI().getPath();
+            String form = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             String key = exchange.getRequestHeaders().getFirst("Idempotency-Key");
             requestKeys.add(key);
 
             if (failuresRemaining.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0) {
-                respond(exchange, failureStatus, "{\"error\":{\"type\":\"api_error\",\"code\":\"simulated\"}}");
+                respond(exchange, failureStatus, "{\"error\":{\"type\":\"api_error\",\"code\":\"" + failureCode + "\"}}");
                 return;
             }
 
-            // One charge per key, even when identical requests arrive at the same instant.
-            Stored stored = responsesByKey.computeIfAbsent(key, k -> newResponse());
+            // One effect per key, even when identical requests arrive at the same instant.
+            Stored stored = responsesByKey.computeIfAbsent(key, k -> newResponse(path, form));
 
             if (responseDelayMillis > 0) {
                 sleep(responseDelayMillis);
@@ -145,7 +179,39 @@ public final class FakeStripeServer {
         }
     }
 
-    private Stored newResponse() {
+    private Stored newResponse(String path, String form) {
+        if (path.equals("/v1/refunds")) {
+            return newRefund(form);
+        }
+        if (path.endsWith("/capture")) {
+            return newCapture(path.split("/")[3]);
+        }
+        return newCharge();
+    }
+
+    /** Like Stripe: capturing an intent that is already captured, under a different key, is a 400. */
+    private Stored newCapture(String intentId) {
+        if (!capturedIntents.add(intentId)) {
+            return new Stored(
+                    400, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"payment_intent_unexpected_state\"}}");
+        }
+        captures.incrementAndGet();
+        return new Stored(200, "{\"id\":\"" + intentId + "\",\"object\":\"payment_intent\",\"status\":\"succeeded\"}");
+    }
+
+    private Stored newRefund(String form) {
+        long amount = 0;
+        for (String field : form.split("&")) {
+            if (field.startsWith("amount=")) {
+                amount = Long.parseLong(field.substring("amount=".length()));
+            }
+        }
+        refundedMinor.addAndGet(amount);
+        int n = refunds.incrementAndGet();
+        return new Stored(200, "{\"id\":\"re_fake_" + n + "\",\"object\":\"refund\",\"status\":\"succeeded\"}");
+    }
+
+    private Stored newCharge() {
         String decline = declineCode;
         if (decline != null) {
             return new Stored(

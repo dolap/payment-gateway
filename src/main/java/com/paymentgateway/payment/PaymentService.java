@@ -3,12 +3,15 @@ package com.paymentgateway.payment;
 import com.paymentgateway.idempotency.IdempotentOperation;
 import com.paymentgateway.idempotency.IdempotentResponse;
 import com.paymentgateway.provider.AuthorizeRequest;
+import com.paymentgateway.provider.CaptureRequest;
 import com.paymentgateway.provider.PaymentProvider;
 import com.paymentgateway.provider.ProviderRejectedException;
 import com.paymentgateway.provider.ProviderResult;
 import com.paymentgateway.provider.ProviderRouter;
+import com.paymentgateway.provider.RefundRequest;
 import java.time.Clock;
 import java.util.UUID;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -101,18 +104,113 @@ public class PaymentService {
         return payment;
     }
 
-    @Transactional
-    public Payment capture(UUID id) {
-        Payment payment = payments.findForUpdate(id).orElseThrow(() -> new PaymentNotFoundException(id));
-        payment.capture(clock.instant());
-        return payment;
+    /**
+     * Capture runs the same three phases as create. Phase 1 validates the capture and reserves it on the
+     * payment, so a capture that cannot apply is never sent and a concurrent one (different key) is turned
+     * away. The client's Idempotency-Key goes to the provider, so a retry after a timeout or crash
+     * captures at most once.
+     */
+    public IdempotentOperation<PaymentResponse, ProviderResult> captureOperation(UUID id) {
+        return new IdempotentOperation<>() {
+            @Override
+            public UUID prepare() {
+                lock(id).beginCapture();
+                return id;
+            }
+
+            @Override
+            public ProviderResult callExternal(UUID paymentId, String idempotencyKey) {
+                Payment payment = payments.findById(paymentId).orElseThrow(() -> new PaymentNotFoundException(paymentId));
+                String providerKey = ProviderIdempotencyKeys.forOperation("capture", idempotencyKey);
+                return callProvider("capture", payment, provider ->
+                        provider.capture(new CaptureRequest(paymentId, payment.providerReference(), providerKey)));
+            }
+
+            @Override
+            public IdempotentResponse<PaymentResponse> complete(UUID paymentId, ProviderResult result) {
+                Payment payment = lock(paymentId);
+                return switch (result) {
+                    case ProviderResult.Succeeded s -> {
+                        payment.capture(clock.instant());
+                        yield IdempotentResponse.of(200, PaymentResponse.from(payment));
+                    }
+                    // The provider says it is already captured, which is what this request wanted. Our
+                    // state was behind, so catch up rather than report a failure.
+                    case ProviderResult.Declined d when ProviderResult.Declined.ALREADY_CAPTURED.equals(d.code()) -> {
+                        log.warn("Provider {} reports payment {} already captured; marking it captured", payment.provider(), payment.id());
+                        payment.capture(clock.instant());
+                        yield IdempotentResponse.of(200, PaymentResponse.from(payment));
+                    }
+                    case ProviderResult.Declined d -> declined("capture", payment, d);
+                };
+            }
+        };
     }
 
-    @Transactional
-    public Payment refund(UUID id, Money amount) {
-        Payment payment = payments.findForUpdate(id).orElseThrow(() -> new PaymentNotFoundException(id));
-        payment.refund(amount, clock.instant());
-        return payment;
+    /** Refund: as {@link #captureOperation}. The amount is reserved before the provider hears of it. */
+    public IdempotentOperation<PaymentResponse, ProviderResult> refundOperation(UUID id, Money amount) {
+        return new IdempotentOperation<>() {
+            @Override
+            public UUID prepare() {
+                lock(id).beginRefund(amount);
+                return id;
+            }
+
+            @Override
+            public ProviderResult callExternal(UUID paymentId, String idempotencyKey) {
+                Payment payment = payments.findById(paymentId).orElseThrow(() -> new PaymentNotFoundException(paymentId));
+                String providerKey = ProviderIdempotencyKeys.forOperation("refund", idempotencyKey);
+                return callProvider("refund", payment, provider ->
+                        provider.refund(new RefundRequest(paymentId, payment.providerReference(), amount, providerKey)));
+            }
+
+            @Override
+            public IdempotentResponse<PaymentResponse> complete(UUID paymentId, ProviderResult result) {
+                Payment payment = lock(paymentId);
+                return switch (result) {
+                    case ProviderResult.Succeeded s -> {
+                        payment.refund(amount, clock.instant());
+                        yield IdempotentResponse.of(200, PaymentResponse.from(payment));
+                    }
+                    case ProviderResult.Declined d -> declined("refund", payment, d);
+                };
+            }
+        };
+    }
+
+    private Payment lock(UUID id) {
+        return payments.findForUpdate(id).orElseThrow(() -> new PaymentNotFoundException(id));
+    }
+
+    /** The provider recorded on the payment (not today's routing rules) makes the call; no transaction is open. */
+    private ProviderResult callProvider(String operation, Payment payment, Function<PaymentProvider, ProviderResult> call) {
+        PaymentProvider provider = router.byName(payment.provider());
+        try {
+            return call.apply(provider);
+        } catch (ProviderRejectedException e) {
+            log.error("Provider {} rejected {} of payment {}: {}", provider.name(), operation, payment.id(), e.getMessage());
+            return new ProviderResult.Declined("provider_rejected", "The payment provider rejected the request");
+        }
+        // ProviderUnavailableException is deliberately not caught: the outcome is unknown, so the key stays
+        // open and the reservation stays in place until a retry with the same key resolves it.
+    }
+
+    /**
+     * The provider said no. Nothing changed there, so the payment keeps its status and is freed for another
+     * attempt. The refusal is stored against this key as a 422, so a replay does not ask the provider again
+     * (use a new key to try again). The decline code is logged, not yet returned to the client.
+     */
+    private IdempotentResponse<PaymentResponse> declined(String operation, Payment payment, ProviderResult.Declined d) {
+        if (ProviderResult.Declined.ALREADY_REFUNDED.equals(d.code())) {
+            // We think there is something left to refund and the provider says there is not. We cannot know
+            // what it refunded, so do not guess at amounts: refuse, and make noise for reconciliation.
+            log.error("DIVERGENCE: provider {} reports payment {} fully refunded, but we have {} of {} refunded",
+                    payment.provider(), payment.id(), payment.refundedAmount(), payment.amount());
+        } else {
+            log.warn("Provider {} declined {} of payment {}: {}", payment.provider(), operation, payment.id(), d.code());
+        }
+        payment.abandonPendingOperation();
+        return IdempotentResponse.of(422, PaymentResponse.from(payment));
     }
 
     @Transactional(readOnly = true)
