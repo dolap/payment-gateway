@@ -32,7 +32,9 @@ import org.springframework.http.ResponseEntity;
             "gateway.resilience.circuit-breaker.sliding-window-size=5",
             "gateway.resilience.circuit-breaker.minimum-calls=5",
             "gateway.resilience.circuit-breaker.failure-rate-threshold=50",
-            "gateway.resilience.circuit-breaker.wait-duration-in-open-state=60s"
+            "gateway.resilience.circuit-breaker.wait-duration-in-open-state=60s",
+            "gateway.outbox.relay.enabled=false",
+            "gateway.webhooks.replay.enabled=false"
         })
 class ProviderResilienceIT extends AbstractApiIT {
 

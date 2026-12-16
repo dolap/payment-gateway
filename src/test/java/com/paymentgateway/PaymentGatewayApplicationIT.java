@@ -14,7 +14,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
  * Proves the application boots against a real PostgreSQL (not H2): Flyway migrates it,
  * Hibernate validates against it, and the health endpoint reports UP.
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+// Background loops off: this context shares one database with the others in the JVM, and a live relay
+// here would publish (and mark published) events that another test is asserting on.
+@SpringBootTest(
+        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"gateway.outbox.relay.enabled=false", "gateway.webhooks.replay.enabled=false"})
 class PaymentGatewayApplicationIT extends PostgresContainerSupport {
 
     @Autowired

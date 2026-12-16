@@ -2,6 +2,7 @@ package com.paymentgateway.payment;
 
 import com.paymentgateway.idempotency.IdempotentOperation;
 import com.paymentgateway.idempotency.IdempotentResponse;
+import com.paymentgateway.outbox.Outbox;
 import com.paymentgateway.provider.AuthorizeRequest;
 import com.paymentgateway.provider.CaptureRequest;
 import com.paymentgateway.provider.PaymentProvider;
@@ -26,11 +27,13 @@ public class PaymentService {
     private final PaymentRepository payments;
     private final ProviderRouter router;
     private final Clock clock;
+    private final Outbox outbox;
 
-    public PaymentService(PaymentRepository payments, ProviderRouter router, Clock clock) {
+    public PaymentService(PaymentRepository payments, ProviderRouter router, Clock clock, Outbox outbox) {
         this.payments = payments;
         this.router = router;
         this.clock = clock;
+        this.outbox = outbox;
     }
 
     /**
@@ -69,7 +72,9 @@ public class PaymentService {
     private UUID prepareCreate(Money amount) {
         PaymentProvider provider = router.select(amount);
         Payment payment = Payment.create(amount, provider.name(), clock.instant());
-        return payments.save(payment).id();
+        payments.save(payment);
+        outbox.record(payment); // same transaction as the insert: the event exists iff the payment does
+        return payment.id();
     }
 
     /**
@@ -101,6 +106,7 @@ public class PaymentService {
             case ProviderResult.Succeeded s -> payment.authorize(s.providerReference(), clock.instant());
             case ProviderResult.Declined d -> payment.fail(d.code(), clock.instant());
         }
+        outbox.record(payment);
         return payment;
     }
 
@@ -131,14 +137,14 @@ public class PaymentService {
                 Payment payment = lock(paymentId);
                 return switch (result) {
                     case ProviderResult.Succeeded s -> {
-                        payment.capture(clock.instant());
+                        captureIfNotYet(payment);
                         yield IdempotentResponse.of(200, PaymentResponse.from(payment));
                     }
                     // The provider says it is already captured, which is what this request wanted. Our
                     // state was behind, so catch up rather than report a failure.
                     case ProviderResult.Declined d when ProviderResult.Declined.ALREADY_CAPTURED.equals(d.code()) -> {
                         log.warn("Provider {} reports payment {} already captured; marking it captured", payment.provider(), payment.id());
-                        payment.capture(clock.instant());
+                        captureIfNotYet(payment);
                         yield IdempotentResponse.of(200, PaymentResponse.from(payment));
                     }
                     case ProviderResult.Declined d -> declined("capture", payment, d);
@@ -170,12 +176,25 @@ public class PaymentService {
                 return switch (result) {
                     case ProviderResult.Succeeded s -> {
                         payment.refund(amount, clock.instant());
+                        outbox.record(payment);
                         yield IdempotentResponse.of(200, PaymentResponse.from(payment));
                     }
                     case ProviderResult.Declined d -> declined("refund", payment, d);
                 };
             }
         };
+    }
+
+    /**
+     * A capture webhook can confirm the capture while this request is still waiting on the provider. The
+     * payment is then already CAPTURED (and the event already recorded): nothing is left to do, and
+     * capturing again would be an invalid transition.
+     */
+    private void captureIfNotYet(Payment payment) {
+        if (payment.status() != PaymentStatus.CAPTURED) {
+            payment.capture(clock.instant());
+            outbox.record(payment);
+        }
     }
 
     private Payment lock(UUID id) {

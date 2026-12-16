@@ -27,6 +27,7 @@ import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
+import org.springframework.http.client.ClientHttpRequestFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -392,5 +393,24 @@ class StripeProviderWireMockTest {
     @Test
     void identifiesItselfAsStripe() {
         assertThat(provider.name()).isEqualTo("stripe");
+    }
+
+    /**
+     * Regression: Spring's JDK-client read timeout can surface as a bare CancellationException instead of an
+     * HttpTimeoutException (it depends on which of the two timers fires first). It must still be "provider
+     * unavailable", never an unhandled error that the API turns into a 500.
+     */
+    @ParameterizedTest
+    @EnumSource(Op.class)
+    void aCancelledExchangeIsATransientFailureLikeAnyTimeout(Op op) {
+        ClientHttpRequestFactory cancelling = (uri, method) -> {
+            throw new java.util.concurrent.CancellationException();
+        };
+        StripeProvider provider = new StripeProvider(
+                new StripeProperties("http://localhost:1", API_KEY, Duration.ofSeconds(2), READ_TIMEOUT),
+                new ObjectMapper(),
+                cancelling);
+
+        assertThatThrownBy(() -> op.call.apply(provider)).isInstanceOf(ProviderUnavailableException.class);
     }
 }

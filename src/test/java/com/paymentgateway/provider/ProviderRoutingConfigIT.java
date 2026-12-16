@@ -12,7 +12,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 
 /** The shipped application.yml: bindings, defaults and sample routing rules in the full app context. */
-@SpringBootTest
+// Background loops off: this context shares one database with the others in the JVM, and a live relay
+// here would publish (and mark published) events that another test is asserting on.
+@SpringBootTest(properties = {"gateway.outbox.relay.enabled=false", "gateway.webhooks.replay.enabled=false"})
 class ProviderRoutingConfigIT extends PostgresContainerSupport {
 
     @Autowired

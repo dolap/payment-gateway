@@ -17,4 +17,10 @@ public interface PaymentRepository extends JpaRepository<Payment, UUID> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select p from Payment p where p.id = :id")
     Optional<Payment> findForUpdate(@Param("id") UUID id);
+
+    /** Same row lock, looked up the way a provider's webhook identifies a payment. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select p from Payment p where p.provider = :provider and p.providerReference = :reference")
+    Optional<Payment> findForUpdateByProviderAndProviderReference(
+            @Param("provider") String provider, @Param("reference") String reference);
 }

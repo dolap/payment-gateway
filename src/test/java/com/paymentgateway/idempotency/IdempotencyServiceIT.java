@@ -27,7 +27,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
  * Deterministic tests of the three-phase protocol. Attempts are held mid-flight with latches, so every
  * scenario happens in a known order rather than depending on timing.
  */
-@SpringBootTest
+// Background loops off: this context shares one database with the others in the JVM, and a live relay
+// here would publish (and mark published) events that another test is asserting on.
+@SpringBootTest(properties = {"gateway.outbox.relay.enabled=false", "gateway.webhooks.replay.enabled=false"})
 class IdempotencyServiceIT extends PostgresContainerSupport {
 
     private static final String KEY = "key-1";

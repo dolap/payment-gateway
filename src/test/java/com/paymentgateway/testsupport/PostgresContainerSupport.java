@@ -11,6 +11,9 @@ import org.testcontainers.containers.PostgreSQLContainer;
  */
 public abstract class PostgresContainerSupport {
 
+    /** HMAC secret FakeBank "signs" its test webhooks with. */
+    public static final String WEBHOOK_SECRET = "whsec_test_0123456789abcdef0123456789abcdef";
+
     private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
 
     static {
@@ -25,5 +28,6 @@ public abstract class PostgresContainerSupport {
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         // Required by the app config (it never has a default); a dummy is fine, no test calls Stripe.
         registry.add("gateway.providers.stripe.api-key", () -> "sk_test_mock");
+        registry.add("gateway.webhooks.fake-bank.secret", () -> WEBHOOK_SECRET);
     }
 }

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.paymentgateway.outbox.PaymentEventPublisher;
 import com.paymentgateway.provider.AuthorizeRequest;
 import com.paymentgateway.provider.CancelRequest;
 import com.paymentgateway.provider.CaptureRequest;
@@ -13,6 +14,7 @@ import com.paymentgateway.provider.RefundRequest;
 import com.paymentgateway.provider.stripe.StripeProvider;
 import com.paymentgateway.testsupport.FakeStripeServer;
 import com.paymentgateway.testsupport.PostgresContainerSupport;
+import com.paymentgateway.testsupport.RecordingPaymentEventPublisher;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -32,6 +34,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -61,7 +64,11 @@ import org.springframework.test.context.DynamicPropertySource;
             "gateway.resilience.call-timeout=2s",
             "gateway.resilience.retry.max-attempts=1",
             "gateway.resilience.circuit-breaker.sliding-window-size=1000",
-            "gateway.resilience.circuit-breaker.minimum-calls=1000"
+            "gateway.resilience.circuit-breaker.minimum-calls=1000",
+            // Background loops are off so tests drive the outbox relay and the webhook replayer themselves,
+            // deterministically. OutboxRelaySchedulerIT proves the timer wiring.
+            "gateway.outbox.relay.enabled=false",
+            "gateway.webhooks.replay.enabled=false"
         })
 @Import(AbstractApiIT.FaultInjection.class)
 abstract class AbstractApiIT extends PostgresContainerSupport {
@@ -139,8 +146,17 @@ abstract class AbstractApiIT extends PostgresContainerSupport {
         }
     }
 
+    static final RecordingPaymentEventPublisher PUBLISHER = new RecordingPaymentEventPublisher();
+
     @TestConfiguration(proxyBeanMethods = false)
     static class FaultInjection {
+        /** Replaces the logging publisher so tests can see, delay and fail publication. */
+        @Bean
+        @Primary
+        PaymentEventPublisher recordingPublisher() {
+            return PUBLISHER;
+        }
+
         @Bean
         static BeanPostProcessor crashableStripe() {
             return new BeanPostProcessor() {
@@ -163,7 +179,8 @@ abstract class AbstractApiIT extends PostgresContainerSupport {
 
     @BeforeEach
     void resetState() {
-        jdbc.execute("TRUNCATE payments, idempotency_keys");
+        jdbc.execute("TRUNCATE payments, idempotency_keys, outbox_events, webhook_events");
+        PUBLISHER.reset();
         STRIPE.reset();
         CRASH_AFTER_NEXT_AUTHORIZE.set(false);
         CRASH_AFTER_NEXT_CAPTURE.set(false);

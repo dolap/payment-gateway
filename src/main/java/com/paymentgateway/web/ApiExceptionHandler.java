@@ -8,6 +8,8 @@ import com.paymentgateway.payment.PaymentDomainException;
 import com.paymentgateway.payment.PaymentNotFoundException;
 import com.paymentgateway.payment.PaymentOperationInProgressException;
 import com.paymentgateway.provider.ProviderUnavailableException;
+import com.paymentgateway.webhook.InvalidWebhookPayloadException;
+import com.paymentgateway.webhook.InvalidWebhookSignatureException;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -74,6 +76,17 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
                 HttpStatus.SERVICE_UNAVAILABLE,
                 "provider_unavailable",
                 "The payment provider is unavailable; retry with the same Idempotency-Key");
+    }
+
+    /** Deliberately says nothing about why: that would tell a forger which part to fix. The reason is in our log. */
+    @ExceptionHandler(InvalidWebhookSignatureException.class)
+    ResponseEntity<ProblemDetail> invalidWebhookSignature(InvalidWebhookSignatureException e) {
+        return problem(HttpStatus.UNAUTHORIZED, "invalid_webhook_signature", "The webhook signature is invalid");
+    }
+
+    @ExceptionHandler(InvalidWebhookPayloadException.class)
+    ResponseEntity<ProblemDetail> invalidWebhookPayload(InvalidWebhookPayloadException e) {
+        return problem(HttpStatus.BAD_REQUEST, "invalid_webhook_payload", e.getMessage());
     }
 
     /** Backstop for the @Version check; the row lock normally serialises concurrent changes first. */

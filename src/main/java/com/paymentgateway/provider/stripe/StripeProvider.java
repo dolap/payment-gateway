@@ -12,6 +12,7 @@ import com.paymentgateway.provider.ProviderResult;
 import com.paymentgateway.provider.ProviderUnavailableException;
 import com.paymentgateway.provider.RefundRequest;
 import java.io.IOException;
+import java.util.concurrent.CancellationException;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -19,10 +20,12 @@ import java.util.Set;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.core.NestedExceptionUtils;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.ClientHttpRequestFactory;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.util.LinkedMultiValueMap;
@@ -58,8 +61,22 @@ public class StripeProvider implements PaymentProvider {
     private final RestClient client;
     private final ObjectMapper mapper;
 
+    @Autowired
     public StripeProvider(StripeProperties properties, ObjectMapper mapper) {
+        this(properties, mapper, defaultRequestFactory(properties));
+    }
+
+    /** For tests that need to control how the HTTP exchange itself fails. */
+    StripeProvider(StripeProperties properties, ObjectMapper mapper, ClientHttpRequestFactory requestFactory) {
         this.mapper = mapper;
+        this.client = RestClient.builder()
+                .baseUrl(properties.baseUrl())
+                .requestFactory(requestFactory)
+                .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + properties.apiKey())
+                .build();
+    }
+
+    private static ClientHttpRequestFactory defaultRequestFactory(StripeProperties properties) {
         HttpClient httpClient = HttpClient.newBuilder()
                 // Plain HTTP/1.1: no h2c upgrade negotiation against stripe-mock or proxies.
                 .version(HttpClient.Version.HTTP_1_1)
@@ -67,11 +84,7 @@ public class StripeProvider implements PaymentProvider {
                 .build();
         JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(httpClient);
         requestFactory.setReadTimeout(properties.readTimeout());
-        this.client = RestClient.builder()
-                .baseUrl(properties.baseUrl())
-                .requestFactory(requestFactory)
-                .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + properties.apiKey())
-                .build();
+        return requestFactory;
     }
 
     @Override
@@ -242,6 +255,11 @@ public class StripeProvider implements PaymentProvider {
             Throwable cause = NestedExceptionUtils.getMostSpecificCause(e);
             throw new ProviderUnavailableException(
                     NAME, operation + " failed: " + cause.getClass().getSimpleName(), e);
+        } catch (CancellationException e) {
+            // Spring's JDK-client read timeout cancels its own future, and when it wins the race against the
+            // client's HttpTimeoutException that cancellation escapes UNWRAPPED. It is still a timeout: the
+            // outcome is unknown. Left alone it surfaced as an HTTP 500 instead of a retryable 503.
+            throw new ProviderUnavailableException(NAME, operation + " failed: read timeout (cancelled)", e);
         }
     }
 

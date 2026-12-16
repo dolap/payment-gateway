@@ -48,6 +48,19 @@ gateway:
       min-latency: ${FAKE_BANK_MIN_LATENCY:50ms}
       max-latency: ${FAKE_BANK_MAX_LATENCY:300ms}
       failure-rate: ${FAKE_BANK_FAILURE_RATE:0.1}
+  webhooks:
+    park-ttl: 24h # how long an event for a not-yet-known payment is retried before it is flagged
+    fake-bank:
+      secret: ${FAKE_BANK_WEBHOOK_SECRET} # no default: secrets come from the environment only
+      tolerance: 5m # max clock skew between the signed timestamp and ours
+    replay:
+      enabled: true
+      interval: 5s
+  outbox:
+    relay:
+      enabled: true
+      poll-interval: 1s
+      batch-size: 100
   routing:
     # Sample rules: first the explicit currencies, otherwise the default provider.
     default-provider: stripe

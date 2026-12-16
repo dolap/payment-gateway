@@ -10,7 +10,10 @@ import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
+import jakarta.persistence.Transient;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -73,6 +76,10 @@ public class Payment {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
+    /** Events raised since the last {@link #pullEvents()}. Never persisted by JPA: the outbox does that. */
+    @Transient
+    private List<PaymentEvent> events = new ArrayList<>();
+
     /** For JPA only. */
     protected Payment() {}
 
@@ -83,6 +90,7 @@ public class Payment {
         this.status = PaymentStatus.CREATED;
         this.createdAt = now;
         this.updatedAt = now;
+        raise(null, now);
     }
 
     public static Payment create(Money amount, String provider, Instant now) {
@@ -104,11 +112,13 @@ public class Payment {
         }
         transitionTo(PaymentStatus.AUTHORIZED, now);
         this.providerReference = providerReference;
+        raise(null, now);
     }
 
     public void capture(Instant now) {
         transitionTo(PaymentStatus.CAPTURED, now);
         this.pendingOperation = null;
+        raise(null, now);
     }
 
     /**
@@ -143,6 +153,7 @@ public class Payment {
 
     public void cancel(Instant now) {
         transitionTo(PaymentStatus.CANCELED, now);
+        raise(null, now);
     }
 
     /**
@@ -157,6 +168,8 @@ public class Payment {
         this.failureReason = reason.length() > MAX_FAILURE_REASON_LENGTH
                 ? reason.substring(0, MAX_FAILURE_REASON_LENGTH)
                 : reason;
+        this.pendingOperation = null; // FAILED is terminal: nothing can still be awaited
+        raise(this.failureReason, now);
     }
 
     /**
@@ -168,6 +181,7 @@ public class Payment {
         transitionTo(totalRefunded.equals(amount) ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED, now);
         this.refundedMinor = totalRefunded.minorUnits();
         this.pendingOperation = null;
+        raise(null, now);
     }
 
     /** @return the total that would be refunded once this refund is applied */
@@ -195,6 +209,21 @@ public class Payment {
         }
         this.status = target;
         this.updatedAt = now;
+    }
+
+    private void raise(String reason, Instant now) {
+        events.add(new PaymentEvent(PaymentEvent.typeFor(status), id, status, amount.minorUnits(),
+                amount.currency().getCurrencyCode(), refundedMinor, provider, reason, now));
+    }
+
+    /**
+     * Returns the events raised since the last call and forgets them. Call it exactly where the change is
+     * persisted (see {@code Outbox.record}), so what changed and what is announced cannot diverge.
+     */
+    public List<PaymentEvent> pullEvents() {
+        List<PaymentEvent> pulled = List.copyOf(events);
+        events.clear();
+        return pulled;
     }
 
     public UUID id() {
