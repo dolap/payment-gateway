@@ -1,11 +1,13 @@
 package com.paymentgateway.provider;
 
 import com.paymentgateway.payment.Money;
+import com.paymentgateway.provider.resilience.ProviderResilience;
 import java.util.Currency;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Component;
 
@@ -30,6 +32,13 @@ public class ProviderRouter {
     private final Map<Currency, PaymentProvider> byCurrency = new HashMap<>();
     private final PaymentProvider defaultProvider;
 
+    /** The application's constructor: every provider is wrapped in time limit, circuit breaker and retry. */
+    @Autowired
+    public ProviderRouter(List<PaymentProvider> providers, RoutingProperties properties, ProviderResilience resilience) {
+        this(providers.stream().map(resilience::protect).toList(), properties);
+    }
+
+    /** Providers used exactly as given, without resilience wrapping. */
     public ProviderRouter(List<PaymentProvider> providers, RoutingProperties properties) {
         for (PaymentProvider provider : providers) {
             if (providersByName.put(provider.name(), provider) != null) {

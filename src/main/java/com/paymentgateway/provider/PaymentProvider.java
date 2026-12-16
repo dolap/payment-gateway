@@ -38,6 +38,16 @@ public interface PaymentProvider {
     /** Stable identifier used in routing configuration and stored alongside payments, e.g. "stripe". */
     String name();
 
+    /**
+     * Whether the provider honours the idempotency key: a repeated request with the same key returns the
+     * original outcome instead of acting again. <b>Only then may the gateway retry a request</b>, because
+     * a retry after a timeout may repeat a call that already took effect. Defaults to false, so a new
+     * provider is never retried until someone has confirmed it deduplicates.
+     */
+    default boolean deduplicatesByIdempotencyKey() {
+        return false;
+    }
+
     /** Reserves the funds without capturing them. */
     ProviderResult authorize(AuthorizeRequest request);
 

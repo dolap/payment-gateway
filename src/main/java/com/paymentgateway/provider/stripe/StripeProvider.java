@@ -79,6 +79,12 @@ public class StripeProvider implements PaymentProvider {
         return NAME;
     }
 
+    /** Stripe returns the original response for a repeated Idempotency-Key, so retrying is safe. */
+    @Override
+    public boolean deduplicatesByIdempotencyKey() {
+        return true;
+    }
+
     @Override
     public ProviderResult authorize(AuthorizeRequest request) {
         MultiValueMap<String, String> form = new LinkedMultiValueMap<>();

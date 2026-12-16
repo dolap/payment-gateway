@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.paymentgateway.payment.Money;
 import com.paymentgateway.provider.fakebank.FakeBankProvider;
+import com.paymentgateway.provider.resilience.ProviderResilience;
 import com.paymentgateway.provider.stripe.StripeProvider;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -14,7 +15,8 @@ class ProviderConfigurationTest {
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withBean(ObjectMapper.class, ObjectMapper::new)
-            .withUserConfiguration(StripeProvider.class, FakeBankProvider.class, ProviderRouter.class);
+            .withUserConfiguration(
+                    StripeProvider.class, FakeBankProvider.class, ProviderResilience.class, ProviderRouter.class);
 
     private static final String[] VALID = {
         "gateway.providers.stripe.api-key=sk_test_x",
@@ -39,6 +41,16 @@ class ProviderConfigurationTest {
             assertThat(context).hasFailed();
             assertThat(context.getStartupFailure()).hasStackTraceContaining("api-key must be set");
         });
+    }
+
+    @Test
+    void invalidResilienceSettingsStopStartup() {
+        runner.withPropertyValues(VALID)
+                .withPropertyValues("gateway.resilience.retry.max-attempts=0")
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).hasStackTraceContaining("max-attempts");
+                });
     }
 
     @Test

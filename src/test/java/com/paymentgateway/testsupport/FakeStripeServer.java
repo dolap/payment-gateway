@@ -41,6 +41,8 @@ public final class FakeStripeServer {
     private final List<String> requestKeys = Collections.synchronizedList(new ArrayList<>());
     private final AtomicInteger charges = new AtomicInteger();
     private final AtomicInteger failuresRemaining = new AtomicInteger();
+    private final AtomicInteger delaysRemaining = new AtomicInteger();
+    private volatile long delayedResponseMillis;
     private final AtomicInteger captures = new AtomicInteger();
     private final AtomicInteger refunds = new AtomicInteger();
     private final AtomicLong refundedMinor = new AtomicLong();
@@ -77,6 +79,15 @@ public final class FakeStripeServer {
         this.responseDelayMillis = millis;
     }
 
+    /**
+     * Delay only the next {@code count} responses by {@code millis}, after their effect has happened. A
+     * retry that follows is answered at once, from the record of the first call.
+     */
+    public void delayNext(int count, long millis) {
+        this.delayedResponseMillis = millis;
+        this.delaysRemaining.set(count);
+    }
+
     /** Fail the next {@code count} requests with {@code status}, before creating anything. */
     public void failNext(int count, int status) {
         failNext(count, status, "simulated");
@@ -102,6 +113,7 @@ public final class FakeStripeServer {
         refunds.set(0);
         refundedMinor.set(0);
         capturedIntents.clear();
+        delaysRemaining.set(0);
         failuresRemaining.set(0);
         responseDelayMillis = 0;
         failureStatus = 0;
@@ -172,7 +184,9 @@ public final class FakeStripeServer {
             // One effect per key, even when identical requests arrive at the same instant.
             Stored stored = responsesByKey.computeIfAbsent(key, k -> newResponse(path, form));
 
-            if (responseDelayMillis > 0) {
+            if (delaysRemaining.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0) {
+                sleep(delayedResponseMillis);
+            } else if (responseDelayMillis > 0) {
                 sleep(responseDelayMillis);
             }
             respond(exchange, stored.status(), stored.body());

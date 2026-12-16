@@ -48,7 +48,21 @@ import org.springframework.test.context.DynamicPropertySource;
  * <p>The sample routing rules apply: USD goes to Stripe (the fake server), EUR and GBP to the fake bank,
  * which is configured here to be instant and never fail.
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(
+        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {
+            "gateway.idempotency.lease-duration=3s",
+            "gateway.providers.stripe.read-timeout=1s",
+            "gateway.providers.fake-bank.min-latency=0ms",
+            "gateway.providers.fake-bank.max-latency=0ms",
+            "gateway.providers.fake-bank.failure-rate=0",
+            // One attempt per request and a breaker that cannot open: these tests pin down the idempotency
+            // protocol's behaviour on a single provider failure. Retry and breaker have their own tests.
+            "gateway.resilience.call-timeout=2s",
+            "gateway.resilience.retry.max-attempts=1",
+            "gateway.resilience.circuit-breaker.sliding-window-size=1000",
+            "gateway.resilience.circuit-breaker.minimum-calls=1000"
+        })
 @Import(AbstractApiIT.FaultInjection.class)
 abstract class AbstractApiIT extends PostgresContainerSupport {
 
@@ -66,12 +80,9 @@ abstract class AbstractApiIT extends PostgresContainerSupport {
 
     @DynamicPropertySource
     static void apiProperties(DynamicPropertyRegistry registry) {
+        // Only what is not known until runtime. Everything else is in the annotation above, where a subclass
+        // can override it (dynamic properties would take precedence over a subclass's own settings).
         registry.add("gateway.providers.stripe.base-url", STRIPE::baseUrl);
-        registry.add("gateway.providers.stripe.read-timeout", () -> "1s");
-        registry.add("gateway.idempotency.lease-duration", () -> "3s");
-        registry.add("gateway.providers.fake-bank.min-latency", () -> "0ms");
-        registry.add("gateway.providers.fake-bank.max-latency", () -> "0ms");
-        registry.add("gateway.providers.fake-bank.failure-rate", () -> "0");
     }
 
     /** Stands in for the process being killed: an Error is not caught by any cleanup in the service. */
@@ -88,6 +99,11 @@ abstract class AbstractApiIT extends PostgresContainerSupport {
         @Override
         public String name() {
             return delegate.name();
+        }
+
+        @Override
+        public boolean deduplicatesByIdempotencyKey() {
+            return delegate.deduplicatesByIdempotencyKey();
         }
 
         @Override

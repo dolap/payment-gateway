@@ -19,6 +19,24 @@ gateway:
     # How long one attempt owns an in-flight Idempotency-Key. Keep it well above the longest provider call
     # (connect + read timeout below): a lease that expires mid-call lets a retry take the key over early.
     lease-duration: ${IDEMPOTENCY_LEASE_DURATION:60s}
+  resilience:
+    # Hard cap on ONE attempt. Keep it above the adapter's connect + read timeouts (2s + 10s below).
+    call-timeout: ${PROVIDER_CALL_TIMEOUT:15s}
+    # Retries apply only to providers that deduplicate by idempotency key (Stripe), and only to transient
+    # failures. max-attempts counts the first try. The idempotency lease must exceed
+    # max-attempts x call-timeout plus backoff; startup fails otherwise.
+    retry:
+      max-attempts: ${PROVIDER_RETRY_MAX_ATTEMPTS:3}
+      initial-backoff: 200ms
+      backoff-multiplier: 2.0
+    # One breaker per provider. Opens when failure-rate-threshold % of the last sliding-window-size calls
+    # failed (once minimum-calls were seen); then refuses calls for wait-duration-in-open-state.
+    circuit-breaker:
+      sliding-window-size: 20
+      minimum-calls: 10
+      failure-rate-threshold: 50
+      wait-duration-in-open-state: 30s
+      permitted-calls-in-half-open: 3
   providers:
     stripe:
       # stripe-mock locally; https://api.stripe.com with a test-mode key for real Stripe.
