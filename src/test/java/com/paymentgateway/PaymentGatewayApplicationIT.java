@@ -37,4 +37,13 @@ class PaymentGatewayApplicationIT extends PostgresContainerSupport {
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(response.getBody()).contains("\"status\":\"UP\"");
     }
+
+    /** The container healthcheck (Dockerfile) and docker compose rely on this endpoint. */
+    @Test
+    void readinessProbeIsUp() {
+        var response = rest.getForEntity("/actuator/health/readiness", String.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(response.getBody()).contains("\"status\":\"UP\"");
+    }
 }

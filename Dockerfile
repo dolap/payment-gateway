@@ -13,4 +13,8 @@ RUN useradd --system --uid 10001 app
 USER app
 COPY --from=build /src/build/libs/*.jar /app.jar
 EXPOSE 8080
+# Healthy once the readiness probe is UP (application started, database reachable). The long start period
+# covers a slow first start; failures during it do not count.
+HEALTHCHECK --interval=10s --timeout=3s --start-period=90s --retries=5 \
+  CMD curl -fsS http://localhost:8080/actuator/health/readiness || exit 1
 ENTRYPOINT ["java", "-jar", "/app.jar"]

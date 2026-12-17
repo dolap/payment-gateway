@@ -24,7 +24,9 @@ services:
       - "12111:12111" # HTTP
       - "12112:12112" # HTTPS
 
-  # The gateway itself. Settings come from .env; the three below point it at the other containers.
+  # The gateway itself. Settings come from .env; the ones below point it at the other containers.
+  # It starts only once Postgres reports healthy, and reports its own health (the Dockerfile HEALTHCHECK, which
+  # calls Actuator's readiness probe): see the HEALTH column of `docker compose ps`.
   app:
     build: .
     env_file: .env
