@@ -68,6 +68,18 @@ gateway:
       enabled: true
       poll-interval: 1s
       batch-size: 100
+      max-attempts: 10 # after this many failed publishes the event is marked DEAD and skipped
+      initial-backoff: 5s # wait before the 2nd attempt; doubles on every failure ...
+      max-backoff: 5m # ... up to this
+  retention:
+    # Deletes finished rows older than these (see RetentionService for exactly which rows).
+    enabled: true
+    interval: 1h
+    initial-delay: 5m
+    idempotency-keys: 24h
+    webhook-events: 30d
+    outbox-events: 30d
+    batch-size: 1000
   routing:
     # Sample rules: first the explicit currencies, otherwise the default provider.
     default-provider: stripe
@@ -84,3 +96,6 @@ management:
     health:
       probes:
         enabled: true
+      group:
+        readiness:
+          include: readinessState,db # ready = started AND the database answers
