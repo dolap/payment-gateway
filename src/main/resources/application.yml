@@ -56,6 +56,13 @@ gateway:
     replay:
       enabled: true
       interval: 5s
+  reconciliation:
+    # Compares our payments with each provider's report and flags differences (never changes a payment).
+    enabled: true
+    interval: 1h
+    initial-delay: 1h
+    lookback: 24h # payments created within this window are compared
+    grace: 5m # payments changed more recently than this are skipped as still in flight
   outbox:
     relay:
       enabled: true

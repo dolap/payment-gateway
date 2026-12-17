@@ -37,16 +37,26 @@ public class FakeBankProvider implements PaymentProvider {
     private final FakeBankProperties properties;
     private final RandomGenerator random;
     private final Sleeper sleeper;
+    private final FakeBankLedger ledger;
 
     @Autowired
+    public FakeBankProvider(FakeBankProperties properties, FakeBankLedger ledger) {
+        this(properties, new Random(), duration -> Thread.sleep(duration), ledger);
+    }
+
     public FakeBankProvider(FakeBankProperties properties) {
-        this(properties, new Random(), duration -> Thread.sleep(duration));
+        this(properties, new FakeBankLedger());
     }
 
     FakeBankProvider(FakeBankProperties properties, RandomGenerator random, Sleeper sleeper) {
+        this(properties, random, sleeper, new FakeBankLedger());
+    }
+
+    FakeBankProvider(FakeBankProperties properties, RandomGenerator random, Sleeper sleeper, FakeBankLedger ledger) {
         this.properties = properties;
         this.random = random;
         this.sleeper = sleeper;
+        this.ledger = ledger;
     }
 
     @Override
@@ -57,24 +67,29 @@ public class FakeBankProvider implements PaymentProvider {
     @Override
     public ProviderResult authorize(AuthorizeRequest request) {
         simulate("authorize");
-        return new ProviderResult.Succeeded("fb_" + UUID.randomUUID());
+        String reference = "fb_" + UUID.randomUUID();
+        ledger.authorized(reference, request.amount().minorUnits(), request.amount().currency().getCurrencyCode());
+        return new ProviderResult.Succeeded(reference);
     }
 
     @Override
     public ProviderResult capture(CaptureRequest request) {
         simulate("capture");
+        ledger.captured(request.providerReference());
         return new ProviderResult.Succeeded(request.providerReference());
     }
 
     @Override
     public ProviderResult cancel(CancelRequest request) {
         simulate("cancel");
+        ledger.canceled(request.providerReference());
         return new ProviderResult.Succeeded(request.providerReference());
     }
 
     @Override
     public ProviderResult refund(RefundRequest request) {
         simulate("refund");
+        ledger.refunded(request.providerReference(), request.amount().minorUnits());
         return new ProviderResult.Succeeded("fbr_" + UUID.randomUUID());
     }
 

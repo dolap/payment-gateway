@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.paymentgateway.outbox.PaymentEventPublisher;
+import com.paymentgateway.provider.fakebank.FakeBankLedger;
 import com.paymentgateway.provider.AuthorizeRequest;
 import com.paymentgateway.provider.CancelRequest;
 import com.paymentgateway.provider.CaptureRequest;
@@ -175,11 +176,15 @@ abstract class AbstractApiIT extends PostgresContainerSupport {
     JdbcTemplate jdbc;
 
     @Autowired
+    FakeBankLedger ledger;
+
+    @Autowired
     ObjectMapper mapper;
 
     @BeforeEach
     void resetState() {
-        jdbc.execute("TRUNCATE payments, idempotency_keys, outbox_events, webhook_events");
+        jdbc.execute("TRUNCATE payments, idempotency_keys, outbox_events, webhook_events, reconciliation_mismatches");
+        ledger.clear();
         PUBLISHER.reset();
         STRIPE.reset();
         CRASH_AFTER_NEXT_AUTHORIZE.set(false);

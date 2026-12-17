@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.paymentgateway.payment.Money;
+import com.paymentgateway.provider.fakebank.FakeBankLedger;
 import com.paymentgateway.provider.fakebank.FakeBankProvider;
 import com.paymentgateway.provider.resilience.ProviderResilience;
 import com.paymentgateway.provider.stripe.StripeProvider;
@@ -15,8 +16,10 @@ class ProviderConfigurationTest {
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withBean(ObjectMapper.class, ObjectMapper::new)
+            .withBean(java.time.Clock.class, java.time.Clock::systemUTC)
             .withUserConfiguration(
-                    StripeProvider.class, FakeBankProvider.class, ProviderResilience.class, ProviderRouter.class);
+                    StripeProvider.class, FakeBankProvider.class, FakeBankLedger.class, ProviderResilience.class,
+                    ProviderRouter.class);
 
     private static final String[] VALID = {
         "gateway.providers.stripe.api-key=sk_test_x",
