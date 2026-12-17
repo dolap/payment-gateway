@@ -18,6 +18,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.IllegalTransactionStateException;
@@ -29,6 +32,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * relay publishes them in order, at least once, from one instance at a time. The relay runs only when a
  * test calls it.
  */
+@ExtendWith(OutputCaptureExtension.class)
 class OutboxIT extends AbstractApiIT {
 
     @Autowired
@@ -189,27 +193,81 @@ class OutboxIT extends AbstractApiIT {
         assertThat(PUBLISHER.published()).hasSize(4);
     }
 
+    /** Pretend the backoff has elapsed, without sleeping. */
+    private void letBackoffElapse() {
+        jdbc.update("UPDATE outbox_events SET next_attempt_at = now() - interval '1 minute' WHERE next_attempt_at IS NOT NULL");
+    }
+
     @Test
-    void aFailingBrokerStopsTheBatchSoOrderIsKeptAndNothingIsLost() throws Exception {
-        String id = eurPayment();
-        post("/payments/" + id + "/capture", newKey(), null);
-        PUBLISHER.failWhen(e -> e.type().equals("payment.authorized"));
+    void aFailingEventBacksOffWhileOtherPaymentsKeepFlowingAndOrderWithinItsPaymentIsKept() throws Exception {
+        String bad = eurPayment();
+        post("/payments/" + bad + "/capture", newKey(), null); // bad: created, authorized, captured
+        String good = eurPayment(); // good: created, authorized
+        PUBLISHER.failWhen(e -> e.aggregateId().toString().equals(bad) && e.type().equals("payment.authorized"));
 
-        assertThat(relay.publishPending()).isEqualTo(1); // created went out, authorized failed
+        int published = relay.publishPending();
 
-        assertThat(PUBLISHER.publishedTypes()).containsExactly("payment.created");
-        assertThat(unpublished()).isEqualTo(2); // authorized and captured: captured must not overtake it
-        var failed = jdbc.queryForMap("SELECT attempts, last_error FROM outbox_events WHERE event_type = 'payment.authorized'");
+        // bad's "created" went out, its "authorized" failed, and "captured" waits behind it; good is not held up
+        assertThat(published).isEqualTo(3);
+        assertThat(PUBLISHER.published().stream().filter(e -> e.aggregateId().toString().equals(good)).map(OutboxEvent::type))
+                .containsExactly("payment.created", "payment.authorized");
+        assertThat(PUBLISHER.published().stream().filter(e -> e.aggregateId().toString().equals(bad)).map(OutboxEvent::type))
+                .containsExactly("payment.created");
+        var failed = jdbc.queryForMap(
+                "SELECT attempts, last_error, next_attempt_at > now() AS backing_off, dead_at FROM outbox_events "
+                        + "WHERE aggregate_id = ?::uuid AND event_type = 'payment.authorized'", bad);
         assertThat(failed.get("attempts")).isEqualTo(1);
         assertThat((String) failed.get("last_error")).contains("broker unavailable");
+        assertThat(failed.get("backing_off")).isEqualTo(true);
+        assertThat(failed.get("dead_at")).isNull();
 
-        PUBLISHER.failWhen(e -> false); // the broker recovers
+        assertThat(relay.publishPending()).isZero(); // still backing off: not hammered, and "captured" still waits
+
+        PUBLISHER.failWhen(e -> false); // the broker recovers and the backoff passes
+        letBackoffElapse();
         assertThat(relay.publishPending()).isEqualTo(2);
 
-        assertThat(PUBLISHER.publishedTypes()).containsExactly("payment.created", "payment.authorized", "payment.captured");
+        assertThat(PUBLISHER.published().stream().filter(e -> e.aggregateId().toString().equals(bad)).map(OutboxEvent::type))
+                .containsExactly("payment.created", "payment.authorized", "payment.captured");
         assertThat(unpublished()).isZero();
-        assertThat(jdbc.queryForObject("SELECT last_error FROM outbox_events WHERE event_type = 'payment.authorized'", String.class))
+        assertThat(jdbc.queryForObject("SELECT last_error FROM outbox_events WHERE event_type = 'payment.authorized' "
+                        + "AND aggregate_id = ?::uuid", String.class, bad))
                 .isNull();
+    }
+
+    @Test
+    void aPoisonEventBecomesDeadAfterMaxAttemptsAndNoLongerBlocksTheQueue(CapturedOutput output) throws Exception {
+        String poison = eurPayment();
+        post("/payments/" + poison + "/capture", newKey(), null); // created, authorized, captured
+        PUBLISHER.failWhen(e -> e.type().equals("payment.authorized") && e.aggregateId().toString().equals(poison));
+        for (int attempt = 1; attempt <= 10; attempt++) { // gateway.outbox.relay.max-attempts defaults to 10
+            relay.publishPending();
+            letBackoffElapse();
+        }
+
+        // DEAD: marked, counted, logged at ERROR, never retried again
+        var dead = jdbc.queryForMap("SELECT attempts, dead_at, next_attempt_at, published_at FROM outbox_events "
+                + "WHERE aggregate_id = ?::uuid AND event_type = 'payment.authorized'", poison);
+        assertThat(dead.get("attempts")).isEqualTo(10);
+        assertThat(dead.get("dead_at")).isNotNull();
+        assertThat(dead.get("next_attempt_at")).isNull();
+        assertThat(dead.get("published_at")).isNull();
+        assertThat(output.getOut()).contains("is DEAD after 10 attempts").contains("ERROR");
+
+        // ... and the rest of the queue is not blocked: the poison payment's later event goes out now, and so does new work
+        String healthy = eurPayment();
+        assertThat(relay.publishPending()).isEqualTo(3); // the poison payment's "captured" plus the new payment's two
+        assertThat(PUBLISHER.published().stream().filter(e -> e.aggregateId().toString().equals(poison)).map(OutboxEvent::type))
+                .containsExactly("payment.created", "payment.captured");
+        assertThat(PUBLISHER.published().stream().filter(e -> e.aggregateId().toString().equals(healthy))).hasSize(2);
+
+        PUBLISHER.failWhen(e -> false); // even once the broker is fine, a DEAD event stays dead until a human re-drives it
+        assertThat(relay.publishPending()).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE dead_at IS NOT NULL", Integer.class)).isEqualTo(1);
+
+        jdbc.update("UPDATE outbox_events SET dead_at = NULL, attempts = 0 WHERE dead_at IS NOT NULL"); // the re-drive
+        assertThat(relay.publishPending()).isEqualTo(1);
+        assertThat(PUBLISHER.publishedTypes()).contains("payment.authorized");
     }
 
     @Test
@@ -219,6 +277,7 @@ class OutboxIT extends AbstractApiIT {
 
         relay.publishPending(); // the broker got "authorized", but we never got to mark it
         PUBLISHER.crashAfterPublishing(e -> false);
+        letBackoffElapse(); // the failed mark means "retry later"
         relay.publishPending();
 
         List<UUID> ids = PUBLISHER.published().stream().map(OutboxEvent::id).toList();
