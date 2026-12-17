@@ -320,7 +320,8 @@ class StripeProviderWireMockTest {
         assertThatThrownBy(() -> op.callOn(provider))
                 .isInstanceOfSatisfying(ProviderUnavailableException.class, e -> {
                     assertThat(e.retryable()).isTrue();
-                    assertThat(e).hasMessageContaining("HttpTimeoutException");
+                    // Which timer wins is a race inside the JDK client (see the CancellationException regression below).
+                    assertThat(e.getMessage()).containsAnyOf("HttpTimeoutException", "read timeout");
                 });
     }
 

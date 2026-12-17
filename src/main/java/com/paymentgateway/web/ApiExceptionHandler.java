@@ -11,12 +11,15 @@ import com.paymentgateway.provider.ProviderUnavailableException;
 import com.paymentgateway.webhook.InvalidWebhookPayloadException;
 import com.paymentgateway.webhook.InvalidWebhookSignatureException;
 import org.springframework.dao.CannotAcquireLockException;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
 /**
@@ -94,6 +97,17 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     ResponseEntity<ProblemDetail> concurrentModification(Exception e) {
         return problem(
                 HttpStatus.CONFLICT, "concurrent_modification", "The payment was modified concurrently; retry");
+    }
+
+    /** Framework errors (missing header, bad JSON, validation) get a {@code code} too, like every other error. */
+    @Override
+    protected ResponseEntity<Object> handleExceptionInternal(
+            Exception ex, Object body, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        ResponseEntity<Object> response = super.handleExceptionInternal(ex, body, headers, status, request);
+        if (response != null && response.getBody() instanceof ProblemDetail pd && status.is4xxClientError()) {
+            pd.setProperty("code", "invalid_request");
+        }
+        return response;
     }
 
     private static ResponseEntity<ProblemDetail> problem(HttpStatus status, String code, String detail) {

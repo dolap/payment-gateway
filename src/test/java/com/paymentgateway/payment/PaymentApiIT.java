@@ -324,6 +324,14 @@ class PaymentApiIT extends AbstractApiIT {
         }
 
         @Test
+        void aMissingKeyHasTheSameStableErrorCodeAsEveryOtherError() throws Exception {
+            ResponseEntity<String> r = post("/payments", null, createBody(1000, "USD"));
+
+            assertThat(r.getStatusCode().value()).isEqualTo(400);
+            assertThat(json(r).get("code").asText()).isEqualTo("invalid_request");
+        }
+
+        @Test
         void blankOrOversizedKeysAreRejected() {
             assertThat(post("/payments", "   ", createBody(1000, "USD")).getStatusCode().value())
                     .isEqualTo(400);
