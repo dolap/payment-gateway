@@ -12,7 +12,9 @@ Needs Docker.
 cp .env.example .env && docker compose up --build
 ```
 
-That starts PostgreSQL, stripe-mock and the gateway on <http://localhost:8080> (health: `/actuator/health`).
+That starts PostgreSQL, stripe-mock and the gateway on <http://localhost:8080>. The first build downloads images and
+compiles the app, and the gateway needs up to a minute to start: wait until `docker compose ps` shows it `healthy`
+(or `/actuator/health` returns `UP`).
 
 ```bash
 # EUR/GBP are routed to FakeBank (full lifecycle). USD goes to stripe-mock, see the note below.
@@ -28,6 +30,9 @@ key. stripe-mock returns fixed canned answers, so it can only check that our Str
 authorization comes back declined. Point `STRIPE_BASE_URL`/`STRIPE_API_KEY` at Stripe test mode for the real thing.
 
 Tests (need Docker for Testcontainers): `./gradlew test`
+
+Releases: pushing a tag such as `v1.0.0` runs the tests and publishes the image to GHCR as `ghcr.io/dolap/payment-gateway:1.0.0`
+(also `1.0` and `latest`).
 
 ## Architecture
 
@@ -79,11 +84,17 @@ Code is packaged by feature: `payment`, `idempotency`, `provider` (+ `stripe`, `
   events are handled by state, not sequence numbers: unknown payment → parked and replayed in provider-time order;
   stale or contradictory → ignored and logged. A webhook never un-captures money.
 - **Transactional outbox, no dual write.** The aggregate records an event on every transition and the outbox row
-  commits with it. A relay publishes in order, at least once, one relay at a time (advisory lock); consumers dedupe on
-  the event id. Trade-off: a permanently failing event blocks the queue (no dead-letter yet).
+  commits with it. A relay publishes at least once, one relay at a time (advisory lock); consumers dedupe on the event
+  id. A failing event backs off exponentially and, after `max-attempts`, is marked `DEAD`, logged at ERROR and skipped,
+  so one poison event never blocks the rest. Order is kept per payment while it retries; if it goes `DEAD`, later events
+  of that payment still go out, so consumers must not assume a gap-free stream. Dead events stay in the table to be
+  re-driven by hand (clear `dead_at`).
 - **Reconciliation only flags.** It compares our payments with a provider report (missing on either side, status,
   amount, refund total), skips anything still in flight, stores each open mismatch once, and resolves it when it
   clears. It never "fixes" money state on a guess.
+- **Old rows are cleaned up.** A scheduled job deletes completed idempotency keys after 24h, and applied/ignored
+  webhooks and published outbox events after 30 days (all configurable). It never touches in-flight keys, parked or
+  expired webhooks, or pending/dead events. Deletes run in small batches so a backlog never holds a long lock.
 - **Security hygiene.** Secrets only from the environment (no defaults in `application.yml`); card data and tokens
   are never persisted or logged; the webhook secret is masked in `toString()`.
 - **Tests use real infrastructure.** Integration tests run against PostgreSQL via Testcontainers (never H2), with
@@ -93,8 +104,9 @@ Code is packaged by feature: `payment`, `idempotency`, `provider` (+ `stripe`, `
 ## Known limits
 
 Breaker state and the FakeBank ledger are per-instance and in memory; only `payment.captured` / `payment.failed`
-webhooks are handled; the default publisher only logs (no broker); old outbox, webhook and idempotency rows are never
-cleaned up; Stripe has no reconciliation report source yet.
+webhooks are handled; the default publisher only logs (no broker); Stripe has no reconciliation report source yet; and
+reconciliation mismatches are only in the `reconciliation_mismatches` table and the ERROR log, with no API to list or
+acknowledge them.
 
 ## Configuration
 
